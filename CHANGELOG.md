@@ -2,6 +2,16 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.3] - 2026-11-30
+### Added
+- Select first result setting (Any result, Apps only, Off), on Apps only by default, so Enter runs the top result without pressing Down
+- Applications section in Settings to hide apps from search results, rescan apps, and see which folders are searched
+- Flatpak and Snap apps on Linux are now found
+### Changed
+- Built-in macOS apps and apps inside subfolders such as Utilities are now found
+- The app scan only writes to disk when installed apps change
+- Pressing Enter before results finish loading now waits for the current results instead of opening an older one
+
 ## [0.6.2] - 2026-11-16
 ### Security
 - Updated the Windows updater ZIP dependency to 9.0.5 for CVE-2026-115905, CVE-2026-115906, and CVE-2026-115909

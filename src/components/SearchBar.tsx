@@ -12,6 +12,12 @@ interface Props {
   onClearDevice: (reopenPicker: boolean) => void;
   showDevicePicker: boolean;
   canExpand: boolean;
+  /**
+   * Set while the highlight was placed automatically: Right Arrow then only
+   * opens file actions with the caret at the end, so it still moves the caret
+   * while the user is editing.
+   */
+  expandNeedsCaretAtEnd: boolean;
   expanded: boolean;
   onArrowDown: () => void;
   onArrowUp: () => void;
@@ -44,6 +50,7 @@ export const SearchBar: React.FC<Props> = ({
   onClearDevice,
   showDevicePicker,
   canExpand,
+  expandNeedsCaretAtEnd,
   expanded,
   onArrowDown,
   onArrowUp,
@@ -146,7 +153,10 @@ export const SearchBar: React.FC<Props> = ({
       case 'ArrowRight':
         // Only hijack ArrowRight to expand file actions; otherwise let it move
         // the text cursor.
-        if (canExpand) {
+        const input = e.currentTarget;
+        const caretAtEnd =
+          input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
+        if (canExpand && (!expandNeedsCaretAtEnd || caretAtEnd)) {
           e.preventDefault();
           onArrowRight();
         }

@@ -21,6 +21,14 @@ import { useEntranceOnShow } from '../hooks/useEntranceOnShow';
 import { OVERLAY_ENTER } from '../animations';
 import { parseInput } from '../utils/parseInput';
 import { stepDown, stepUp } from '../utils/navigation';
+import {
+  AUTO_SELECT_KEY,
+  AutoSelectMode,
+  DEFAULT_AUTO_SELECT,
+  parseAutoSelect,
+  resultKey,
+  selectionForResults,
+} from '../utils/selection';
 import { describeError } from '../utils/errors';
 
 interface IncomingPair {
@@ -35,8 +43,14 @@ export const Overlay: React.FC = () => {
 
   const [inputValue, setInputValue] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
-  // -1 means nothing is highlighted yet; navigation begins highlighting at 0.
+  // -1 means nothing is highlighted; the "Select first result" setting may
+  // highlight row 0 when results arrive.
   const [selectedIndex, setSelectedIndex] = useState(-1);
+  const [autoSelect, setAutoSelect] = useState<AutoSelectMode>(DEFAULT_AUTO_SELECT);
+  // Whether the user moved the highlight (keyboard or mouse) since the query
+  // last changed, and which row they chose. A user choice is never overridden.
+  const [userMoved, setUserMoved] = useState(false);
+  const [userKey, setUserKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,6 +74,14 @@ export const Overlay: React.FC = () => {
   const [setupPending, setSetupPending] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  // Only the newest search may set results, so a slow earlier query that
+  // finishes late cannot replace newer results.
+  const searchSeqRef = useRef(0);
+  // True while the shown results belong to an older query than the input.
+  const searchPendingRef = useRef(false);
+  // Enter pressed while a local search was pending: run the top result once
+  // it arrives, if the auto-select rule picks one.
+  const pendingEnterRef = useRef(false);
 
   const { apply: applyTheme } = useTheme();
   const nav = useNavigate();
@@ -201,9 +223,39 @@ export const Overlay: React.FC = () => {
     };
   }, []);
 
-  // Reset to -1 (nothing highlighted) whenever the result set changes.
+  // Settings is a separate route, so the overlay remounts after it and this
+  // picks up a changed preference.
   useEffect(() => {
-    setSelectedIndex(-1);
+    invoke<string | null>('get_setting', { key: AUTO_SELECT_KEY })
+      .then(v => setAutoSelect(parseAutoSelect(v)))
+      .catch(() => undefined);
+  }, []);
+
+  // A new query starts with no user choice and no queued Enter.
+  useEffect(() => {
+    setUserMoved(false);
+    setUserKey(null);
+    pendingEnterRef.current = false;
+  }, [inputValue, selectedDevice]);
+
+  // Decide the highlight for each new result set, and run a queued Enter.
+  useEffect(() => {
+    const next = selectionForResults({
+      results,
+      mode: autoSelect,
+      remote: selectedDevice !== null,
+      userMoved,
+      userSelectedKey: userKey,
+    });
+    setSelectedIndex(next);
+    if (pendingEnterRef.current) {
+      pendingEnterRef.current = false;
+      const top = results[next];
+      if (top && !selectedDevice) openSelected(top);
+    }
+    // Runs only when the result set changes; the other values are read as of
+    // that render on purpose.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [results]);
 
   // Check folder-search readiness when entering folder mode, and refresh it when
@@ -250,6 +302,10 @@ export const Overlay: React.FC = () => {
   }, [inputValue, selectedDevice]);
 
   useEffect(() => {
+    const seq = ++searchSeqRef.current;
+    const isCurrent = () => seq === searchSeqRef.current;
+    searchPendingRef.current = false;
+
     // The picker is open: defer searching until a device is chosen.
     if (showDevicePicker) {
       return;
@@ -267,10 +323,12 @@ export const Overlay: React.FC = () => {
         setRemoteSearchLoading(true);
         invoke<SearchResult[]>('search_remote', { deviceId: selectedDevice.device_id, query })
           .then(r => {
+            if (!isCurrent()) return;
             setResults(r);
             setRemoteSearchLoading(false);
           })
           .catch(e => {
+            if (!isCurrent()) return;
             setError(describeError(e, `Could not search ${selectedDevice.device_name}. Try again.`));
             setResults([]);
             setRemoteSearchLoading(false);
@@ -290,15 +348,20 @@ export const Overlay: React.FC = () => {
       return;
     }
     setError(null);
+    searchPendingRef.current = true;
     const handle = setTimeout(async () => {
       setLoading(true);
       try {
-        if (mode === 'local') {
-          setResults(await invoke<SearchResult[]>('search_local', { query }));
-        } else if (mode === 'folder') {
-          setResults(await invoke<SearchResult[]>('search_local', { query: '/' + query }));
-        }
+        const r = await invoke<SearchResult[]>('search_local', {
+          query: mode === 'folder' ? '/' + query : query,
+        });
+        if (!isCurrent()) return;
+        searchPendingRef.current = false;
+        setResults(r);
       } catch (e) {
+        if (!isCurrent()) return;
+        searchPendingRef.current = false;
+        pendingEnterRef.current = false;
         setError(describeError(e, 'Search failed. Try again, or rescan your folders in Settings.'));
         setResults([]);
       } finally {
@@ -326,16 +389,32 @@ export const Overlay: React.FC = () => {
 
   // Keyboard navigation is driven from the search input (which retains focus
   // throughout) so the user can keep refining the query while browsing results.
+  // Any keyboard or mouse move is the user's choice and is kept when results
+  // update. Moving up from the top row clears the highlight, and it stays
+  // clear until the query changes, so Enter then does nothing.
+  const moveSelection = (next: number) => {
+    const target = next >= 0 ? results[next] : undefined;
+    setUserMoved(true);
+    setUserKey(target ? resultKey(target) : null);
+    setSelectedIndex(target ? next : -1);
+  };
+
   const handleArrowDown = () => {
-    setSelectedIndex(i => stepDown(i, results.length));
+    moveSelection(stepDown(selectedIndex, results.length));
   };
 
   const handleArrowUp = () => {
-    setSelectedIndex(i => stepUp(i));
+    moveSelection(stepUp(selectedIndex));
     searchInputRef.current?.focus();
   };
 
   const handleEnter = () => {
+    // The shown results are from an older query: wait for the current one
+    // rather than open a row the user may not mean.
+    if (searchPendingRef.current && !userMoved && !selectedDevice && autoSelect !== 'off') {
+      pendingEnterRef.current = true;
+      return;
+    }
     const result = results[selectedIndex];
     if (selectedIndex < 0 || !result) return;
     // Remote directory results (folder search) have no transfer/launch action;
@@ -518,6 +597,7 @@ export const Overlay: React.FC = () => {
           onClearDevice={clearDevice}
           showDevicePicker={showDevicePicker}
           canExpand={canExpand}
+          expandNeedsCaretAtEnd={!userMoved}
           expanded={expandedResultPath !== null}
           onArrowDown={handleArrowDown}
           onArrowUp={handleArrowUp}
@@ -635,7 +715,7 @@ export const Overlay: React.FC = () => {
             results={results}
             selectedIndex={selectedIndex}
             onSelect={openSelected}
-            onHover={setSelectedIndex}
+            onHover={moveSelection}
             confirmingPath={confirmingTransfer?.path ?? null}
             confirmMessage={
               confirmingTransfer && selectedDevice

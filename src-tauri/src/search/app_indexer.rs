@@ -1,4 +1,5 @@
 use crate::storage::{AppRow, Db, DbError};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
@@ -42,31 +43,168 @@ pub enum AppIndexError {
     Parse(String),
 }
 
-/// Scan all installed applications on the current platform and populate the
-/// applications table, replacing any previously indexed apps. Returns the count.
-pub async fn run_app_scan(db: &Db) -> Result<usize, AppIndexError> {
-    db.clear_apps().await?;
-    let apps = discover_apps()?;
-    let count = apps.len();
-    for app in apps {
-        if let Err(e) = db.upsert_app(&app).await {
-            tracing::warn!("app_indexer: failed to store app {}: {}", app.name, e);
-        }
-    }
-    tracing::info!("app_indexer: indexed {} applications", count);
-    Ok(count)
+/// A folder the application scan looks in, and whether it exists on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AppScanLocation {
+    pub path:   String,
+    pub exists: bool,
 }
 
-/// Discover installed applications for the current platform.
-fn discover_apps() -> Result<Vec<AppRow>, AppIndexError> {
-    #[cfg(target_os = "linux")]
-    return linux::discover();
-    #[cfg(target_os = "windows")]
-    return windows::discover();
+/// What an application scan found and whether it changed the stored index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppScanOutcome {
+    pub count:   usize,
+    pub changed: bool,
+}
+
+/// Deepest folder level the macOS walk descends to below a scan folder.
+///
+/// Level 1 covers folders such as Utilities and vendor folders like
+/// "DaVinci Resolve"; the extra levels leave room for vendors that nest one
+/// more folder without walking arbitrarily deep trees.
+#[cfg(any(test, target_os = "macos"))]
+const MAX_APP_DEPTH: usize = 3;
+
+/// The folders the application scan uses on this OS, each marked with whether
+/// it exists. The scan, onboarding and Settings all read this one list.
+pub fn app_scan_locations() -> Vec<AppScanLocation> {
+    candidate_dirs()
+        .into_iter()
+        .map(|path| AppScanLocation {
+            exists: path.is_dir(),
+            path:   path.to_string_lossy().into_owned(),
+        })
+        .collect()
+}
+
+/// Every folder the scan would use on this OS, present or not.
+fn candidate_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
-    return macos::discover();
+    return macos_dirs(dirs::home_dir().as_deref());
+    #[cfg(target_os = "linux")]
+    return linux_dirs(Path::new("/"), dirs::data_local_dir().as_deref());
+    #[cfg(target_os = "windows")]
+    return windows_dirs(
+        dirs::data_dir().as_deref(),
+        &std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\ProgramData")),
+    );
     #[allow(unreachable_code)]
-    Ok(vec![])
+    Vec::new()
+}
+
+/// macOS scan folders: the system and per-user Applications folders plus the
+/// sealed system volume's own Applications folder (Calculator, Notes, Terminal).
+#[cfg(any(test, target_os = "macos"))]
+fn macos_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = home {
+        dirs.push(home.join("Applications"));
+    }
+    dirs.push(PathBuf::from("/System/Applications"));
+    dirs
+}
+
+/// Linux scan folders for `.desktop` entries, including the Flatpak (system
+/// and per-user) and Snap export folders. `system_root` is `/` outside tests.
+#[cfg(any(test, target_os = "linux"))]
+fn linux_dirs(system_root: &Path, data_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![system_root.join("usr/share/applications")];
+    if let Some(home) = data_home {
+        dirs.push(home.join("applications"));
+    }
+    dirs.push(system_root.join("var/lib/flatpak/exports/share/applications"));
+    if let Some(home) = data_home {
+        dirs.push(home.join("flatpak/exports/share/applications"));
+    }
+    dirs.push(system_root.join("var/lib/snapd/desktop/applications"));
+    dirs
+}
+
+/// Windows scan folders: the per-user and all-users Start Menu Programs folders.
+/// Microsoft Store apps do not place shortcuts here, so they are not covered.
+#[cfg(any(test, target_os = "windows"))]
+fn windows_dirs(app_data: Option<&Path>, program_data: &Path) -> Vec<PathBuf> {
+    let programs = Path::new("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs");
+    let mut dirs = Vec::new();
+    if let Some(app_data) = app_data {
+        dirs.push(app_data.join(&programs));
+    }
+    dirs.push(program_data.join(&programs));
+    dirs
+}
+
+/// Keep only the candidate folders that exist, so missing ones are skipped.
+fn existing_dirs(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    candidates.into_iter().filter(|d| d.is_dir()).collect()
+}
+
+/// Find `.app` bundles under `root`, descending into ordinary folders up to
+/// `max_depth` levels but never into a bundle itself. Unreadable folders are
+/// skipped rather than failing the scan.
+#[cfg(any(test, target_os = "macos"))]
+fn find_app_bundles(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    walk_for_bundles(root, 0, max_depth, &mut found);
+    found.sort();
+    found
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn walk_for_bundles(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::debug!("app_indexer: skipping unreadable {}: {}", dir.display(), e);
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("app") {
+            // Follows a symlinked bundle, but the bundle is never walked into.
+            if path.is_dir() {
+                out.push(path);
+            }
+            continue;
+        }
+        // `file_type` does not follow symlinks, so linked folders are not
+        // walked and a link cycle cannot loop the scan.
+        let is_plain_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_plain_dir && depth < max_depth {
+            walk_for_bundles(&path, depth + 1, max_depth, out);
+        }
+    }
+}
+
+/// Scan installed applications and bring the applications table in line with
+/// what is on disk. The table is only written when something changed, so a
+/// normal launch costs no database writes. Returns the count and whether the
+/// stored index changed.
+pub async fn run_app_scan(db: &Db) -> Result<AppScanOutcome, AppIndexError> {
+    let dirs = existing_dirs(candidate_dirs());
+    let apps = discover_apps(&dirs);
+    let count = apps.len();
+    let changed = db.sync_apps(&apps).await?;
+    tracing::info!(count, changed, "app_indexer: application scan finished");
+    Ok(AppScanOutcome { count, changed })
+}
+
+/// Discover installed applications in `dirs` for the current platform.
+#[allow(unused_variables)]
+fn discover_apps(dirs: &[PathBuf]) -> Vec<AppRow> {
+    #[cfg(target_os = "linux")]
+    return linux::discover(dirs);
+    #[cfg(target_os = "windows")]
+    return windows::discover(dirs);
+    #[cfg(target_os = "macos")]
+    return macos::discover(dirs);
+    #[allow(unreachable_code)]
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -74,19 +212,19 @@ mod linux {
     use super::*;
     use std::fs;
 
-    /// Scan /usr/share/applications and ~/.local/share/applications for .desktop files.
-    pub fn discover() -> Result<Vec<AppRow>, AppIndexError> {
+    /// Read the `.desktop` entries in each scan folder. Unreadable folders and
+    /// entries are skipped rather than failing the scan.
+    pub fn discover(dirs: &[PathBuf]) -> Vec<AppRow> {
         let mut apps = Vec::new();
-        let dirs = vec![
-            std::path::PathBuf::from("/usr/share/applications"),
-            dirs::data_local_dir().unwrap_or_default().join("applications"),
-        ];
         for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    tracing::debug!("app_indexer: skipping unreadable {}: {}", dir.display(), e);
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                     continue;
@@ -96,7 +234,7 @@ mod linux {
                 }
             }
         }
-        Ok(apps)
+        apps
     }
 
     fn parse_desktop_file(path: &std::path::Path) -> Result<AppRow, AppIndexError> {
@@ -255,32 +393,28 @@ Type=Application";
 mod windows {
     use super::*;
 
-    /// Scan the per-user and system Start Menu Programs directories for .lnk shortcuts.
-    pub fn discover() -> Result<Vec<AppRow>, AppIndexError> {
+    /// Collect `.lnk` shortcuts from each Start Menu Programs folder, recursing
+    /// into subfolders. Unreadable folders are skipped rather than failing.
+    pub fn discover(dirs: &[PathBuf]) -> Vec<AppRow> {
         let mut apps = Vec::new();
-        let dirs = vec![
-            dirs::data_dir()
-                .unwrap_or_default()
-                .join("Microsoft\\Windows\\Start Menu\\Programs"),
-            std::path::PathBuf::from(
-                "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs",
-            ),
-        ];
         for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            scan_lnk_dir(&dir, &mut apps)?;
+            scan_lnk_dir(dir, &mut apps);
         }
-        Ok(apps)
+        apps
     }
 
-    fn scan_lnk_dir(dir: &std::path::Path, apps: &mut Vec<AppRow>) -> Result<(), AppIndexError> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
+    fn scan_lnk_dir(dir: &Path, apps: &mut Vec<AppRow>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::debug!("app_indexer: skipping unreadable {}: {}", dir.display(), e);
+                return;
+            }
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                scan_lnk_dir(&path, apps)?;
+                scan_lnk_dir(&path, apps);
             } else if path.extension().and_then(|e| e.to_str()) == Some("lnk") {
                 let name = path
                     .file_stem()
@@ -301,7 +435,6 @@ mod windows {
                 });
             }
         }
-        Ok(())
     }
 
     /// Extract a shortcut's icon, encode it as a PNG, cache it under the user's
@@ -427,54 +560,42 @@ mod windows {
 mod macos {
     use super::*;
 
-    /// Scan /Applications and ~/Applications for .app bundles.
-    pub fn discover() -> Result<Vec<AppRow>, AppIndexError> {
+    /// Collect `.app` bundles from each scan folder and its subfolders.
+    pub fn discover(dirs: &[PathBuf]) -> Vec<AppRow> {
         let mut apps = Vec::new();
-        let dirs = vec![
-            std::path::PathBuf::from("/Applications"),
-            dirs::home_dir().unwrap_or_default().join("Applications"),
-        ];
         for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("app") {
-                    if let Ok(app) = parse_app_bundle(&path) {
-                        apps.push(app);
-                    }
+            for bundle in find_app_bundles(dir, MAX_APP_DEPTH) {
+                match parse_app_bundle(&bundle) {
+                    Ok(app) => apps.push(app),
+                    Err(e) => tracing::debug!("app_indexer: skipping {}: {}", bundle.display(), e),
                 }
             }
         }
-        Ok(apps)
+        apps
     }
 
     fn parse_app_bundle(path: &std::path::Path) -> Result<AppRow, AppIndexError> {
         // Prefer the display name from Contents/Info.plist, falling back to the
         // bundle file stem when the plist is absent or unreadable.
-        let plist_path = path.join("Contents").join("Info.plist");
-        let name = if plist_path.exists() {
-            let val: plist::Value =
-                plist::from_file(&plist_path).map_err(|e| AppIndexError::Parse(e.to_string()))?;
-            let dict = val
-                .as_dictionary()
-                .ok_or_else(|| AppIndexError::Parse("plist not a dict".into()))?;
-            dict.get("CFBundleDisplayName")
-                .or_else(|| dict.get("CFBundleName"))
-                .and_then(|v| v.as_string())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    path.file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                })
-        } else {
+        let file_stem = || {
             path.file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default()
         };
+        let plist_path = path.join("Contents").join("Info.plist");
+        // An unreadable plist falls back to the bundle name instead of
+        // dropping the application.
+        let name = plist::from_file::<_, plist::Value>(&plist_path)
+            .ok()
+            .and_then(|val| {
+                let dict = val.as_dictionary()?;
+                dict.get("CFBundleDisplayName")
+                    .or_else(|| dict.get("CFBundleName"))
+                    .and_then(|v| v.as_string())
+                    .map(|s| s.to_string())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(file_stem);
         if name.is_empty() {
             return Err(AppIndexError::Parse("empty name".into()));
         }
@@ -633,6 +754,154 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh, empty temporary folder for one test.
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("synapt_{tag}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn bundle(path: &Path) {
+        std::fs::create_dir_all(path.join("Contents")).unwrap();
+    }
+
+    fn app(source_path: &str, name: &str) -> AppRow {
+        AppRow {
+            id: 0,
+            name: name.to_string(),
+            exec: source_path.to_string(),
+            icon_path: None,
+            platform: "macos".to_string(),
+            source_path: source_path.to_string(),
+        }
+    }
+
+    #[test]
+    fn walk_finds_bundles_in_nested_folders() {
+        let root = temp_root("walk_nested");
+        bundle(&root.join("Top.app"));
+        bundle(&root.join("Utilities").join("Terminal.app"));
+        bundle(&root.join("Vendor").join("Suite").join("Tool.app"));
+
+        let found = find_app_bundles(&root, MAX_APP_DEPTH);
+        let names: Vec<_> = found
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names.len(), 3, "got {names:?}");
+        assert!(names.contains(&"Terminal.app".to_string()));
+        assert!(names.contains(&"Tool.app".to_string()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn walk_does_not_descend_into_bundles() {
+        let root = temp_root("walk_bundle");
+        let outer = root.join("Outer.app");
+        bundle(&outer);
+        bundle(&outer.join("Contents").join("Helpers").join("Inner.app"));
+
+        let found = find_app_bundles(&root, MAX_APP_DEPTH);
+        assert_eq!(found, vec![outer]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn walk_stops_at_max_depth() {
+        let root = temp_root("walk_depth");
+        bundle(&root.join("a").join("b").join("c").join("d").join("Deep.app"));
+        bundle(&root.join("a").join("b").join("c").join("Shallow.app"));
+
+        let found = find_app_bundles(&root, MAX_APP_DEPTH);
+        assert_eq!(found.len(), 1, "got {found:?}");
+        assert!(found[0].ends_with("Shallow.app"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missing_scan_folder_is_skipped() {
+        let missing = std::env::temp_dir().join(format!("synapt_missing_{}", uuid::Uuid::new_v4()));
+        assert!(find_app_bundles(&missing, MAX_APP_DEPTH).is_empty());
+        assert!(existing_dirs(vec![missing]).is_empty());
+    }
+
+    #[test]
+    fn macos_dirs_include_system_and_user_folders() {
+        let dirs = macos_dirs(Some(Path::new("/Users/someone")));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/Applications"),
+                PathBuf::from("/Users/someone/Applications"),
+                PathBuf::from("/System/Applications"),
+            ]
+        );
+        assert_eq!(macos_dirs(None).len(), 2);
+    }
+
+    #[test]
+    fn linux_extra_folders_are_used_only_when_present() {
+        let root = temp_root("linux_root");
+        let home = root.join("home").join(".local").join("share");
+        let flatpak = root.join("var/lib/flatpak/exports/share/applications");
+        std::fs::create_dir_all(&flatpak).unwrap();
+        std::fs::create_dir_all(root.join("usr/share/applications")).unwrap();
+
+        let candidates = linux_dirs(&root, Some(&home));
+        assert_eq!(candidates.len(), 5);
+        assert!(candidates.contains(&root.join("var/lib/snapd/desktop/applications")));
+        assert!(candidates.contains(&home.join("flatpak/exports/share/applications")));
+
+        let used = existing_dirs(candidates);
+        assert_eq!(used, vec![root.join("usr/share/applications"), flatpak]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn windows_dirs_use_both_start_menus() {
+        let dirs = windows_dirs(Some(Path::new("AppData")), Path::new("ProgramData"));
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[0].starts_with("AppData"));
+        assert!(dirs[1].starts_with("ProgramData"));
+        assert!(dirs.iter().all(|d| d.ends_with("Programs")));
+    }
+
+    #[test]
+    fn scan_locations_mark_existence() {
+        let locations = app_scan_locations();
+        for loc in &locations {
+            assert_eq!(loc.exists, Path::new(&loc.path).is_dir(), "{loc:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_writes_only_when_something_changed() {
+        let db = Db::open_in_memory().await.unwrap();
+        let first = vec![app("/A/One.app", "One"), app("/A/Two.app", "Two")];
+
+        assert!(db.sync_apps(&first).await.unwrap(), "first sync must write");
+        assert!(!db.sync_apps(&first).await.unwrap(), "unchanged sync must not write");
+
+        let ids_by_path = |rows: &[AppRow]| {
+            rows.iter()
+                .map(|a| (a.source_path.clone(), a.id))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let ids_before = ids_by_path(&db.get_all_apps().await.unwrap());
+        let renamed = vec![app("/A/One.app", "One Renamed"), app("/A/Two.app", "Two")];
+        assert!(db.sync_apps(&renamed).await.unwrap());
+        let rows = db.get_all_apps().await.unwrap();
+        assert_eq!(ids_by_path(&rows), ids_before, "an update keeps row ids");
+        assert!(rows.iter().any(|a| a.name == "One Renamed"));
+
+        let removed = vec![app("/A/Two.app", "Two")];
+        assert!(db.sync_apps(&removed).await.unwrap());
+        let rows = db.get_all_apps().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(db.count_apps().await.unwrap(), 1);
+        assert_eq!(rows[0].source_path, "/A/Two.app");
+    }
 
     #[tokio::test]
     async fn run_app_scan_does_not_panic_without_app_dirs() {
