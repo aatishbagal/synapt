@@ -1165,17 +1165,18 @@ pub async fn auto_update_enabled(db: &crate::storage::Db) -> bool {
     db.get_setting("auto_update_check").await.ok().flatten().as_deref() != Some("false")
 }
 
-/// Run the startup update check, when the setting allows it.
+/// Run the automatic update check (at startup, then about once a day) when
+/// the setting allows it and the cached result is old enough.
 ///
-/// Emits `update-available` so an open Settings window can show the result
-/// without the user asking, and notifies as well, since at launch they are
-/// unlikely to be looking at Settings at all.
+/// The check emits `update-available`, so an open Settings window and the home
+/// screen notice show the result without the user asking. A system notification is sent the first time each version is found, since the user is unlikely to be looking at Settings.
 pub async fn run_auto_update_check(app: &tauri::AppHandle, db: &crate::storage::Db) {
-    if !auto_update_enabled(db).await {
-        tracing::debug!("automatic update check is disabled");
+    let enabled = auto_update_enabled(db).await;
+    if !crate::updates::auto_check_due(enabled, crate::updates::last_success(), crate::updates::now()) {
+        tracing::debug!(enabled, "automatic update check not due");
         return;
     }
-    let (app_update, core_update) = tokio::join!(check_for_update(app.clone()), check_core_update());
+    let ((app_update, newly_found), core_update) = tokio::join!(check_and_record(app), check_core_update());
     if let Some(error) = &core_update.check_error {
         tracing::warn!("core update check failed: {error}");
     }
@@ -1185,11 +1186,8 @@ pub async fn run_auto_update_check(app: &tauri::AppHandle, db: &crate::storage::
     match app_update {
         Ok(Some(info)) => {
             tracing::info!("update available: v{}", info.version);
-            if crate::notify::enabled(db).await {
+            if newly_found && crate::notify::enabled(db).await {
                 crate::notify::update_available(app, &info.version);
-            }
-            if let Err(e) = app.emit("update-available", &info) {
-                tracing::warn!("could not emit update-available: {e}");
             }
         }
         Ok(None) => tracing::info!("update check: already up to date"),
@@ -1197,20 +1195,11 @@ pub async fn run_auto_update_check(app: &tauri::AppHandle, db: &crate::storage::
     }
 }
 
-/// An available update, as shown in the About section.
-#[derive(Clone, serde::Serialize)]
-pub struct UpdateInfo {
-    /// Version offered by the update endpoint.
-    pub version: String,
-    /// Version currently running.
-    pub current: String,
-    /// Release notes from the endpoint, empty when it supplies none.
-    pub notes:   String,
-}
+use crate::updates::UpdateInfo;
 
-/// Check the update endpoint, returning None when already up to date.
-#[tauri::command]
-pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+/// Ask the update endpoint for a newer version, returning None when already
+/// up to date. Does not touch the cache; see [`check_and_record`].
+async fn fetch_update(app: &tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     use tauri_plugin_updater::UpdaterExt;
 
     let update = app
@@ -1223,8 +1212,37 @@ pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo
     Ok(update.map(|u| UpdateInfo {
         version: u.version.clone(),
         current: u.current_version.clone(),
-        notes:   u.body.clone().unwrap_or_default(),
+        notes: u.body.clone().unwrap_or_default(),
     }))
+}
+
+/// Check for an update, store the result in the shared cache, and emit
+/// `update-available` when one is found. Every check goes through here so the
+/// startup, daily and manual checks all leave the same cached result. The flag
+/// is true the first time a version is found.
+async fn check_and_record(app: &tauri::AppHandle) -> (Result<Option<UpdateInfo>, String>, bool) {
+    let result = fetch_update(app).await;
+    let newly_found = crate::updates::record(&result);
+    if let Ok(Some(info)) = &result {
+        if let Err(e) = app.emit("update-available", info) {
+            tracing::warn!("could not emit update-available: {e}");
+        }
+    }
+    (result, newly_found)
+}
+
+/// Check the update endpoint now, returning None when already up to date. The
+/// Settings "Check for updates" button calls this, so it always goes to the
+/// network; the result also refreshes the cache.
+#[tauri::command]
+pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    check_and_record(&app).await.0
+}
+
+/// The cached update check result. Makes no network call.
+#[tauri::command]
+pub fn get_update_status() -> crate::updates::UpdateStatus {
+    crate::updates::current_status()
 }
 
 /// Relaunch the app so a setting that is only read at startup (experimental_ui)
