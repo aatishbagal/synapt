@@ -15,6 +15,8 @@ import { EmptyState } from '../components/EmptyState';
 import { CrashPopup, CrashReport } from '../components/CrashPopup';
 import { WhatsNewModal, WhatsNewEntry } from '../components/WhatsNewModal';
 import { SetupFlow } from '../components/SetupFlow';
+import { UpdateNotice } from '../components/UpdateNotice';
+import { useUpdateNotice } from '../hooks/useUpdateNotice';
 import { Peer, SearchResult, TrustedPeer, DeviceOption, IndexProgress, IpcStatus } from '../types';
 import { useTheme } from '../hooks/useTheme';
 import { useEntranceOnShow } from '../hooks/useEntranceOnShow';
@@ -85,6 +87,8 @@ export const Overlay: React.FC = () => {
 
   const { apply: applyTheme } = useTheme();
   const nav = useNavigate();
+  // Lowest priority: never shown over the crash report, What's New or setup.
+  const updateNotice = useUpdateNotice(crashReport !== null || whatsNew !== null || setupPending);
 
   // Subtle SynaptClip presence indicator; refreshed every 30 seconds.
   useEffect(() => {
@@ -627,6 +631,22 @@ export const Overlay: React.FC = () => {
 
       <SearchLoadingBar visible={remoteSearchLoading} />
       <TransferCard />
+
+      {/* Only on the idle screen, so it never competes with results. */}
+      <AnimatePresence>
+        {updateNotice.visible && updateNotice.info && inputValue.length === 0 && !selectedDevice && !showDevicePicker && (
+          <UpdateNotice
+            key="update-notice"
+            appName="Synapt"
+            version={updateNotice.info.version}
+            installing={updateNotice.installing}
+            error={updateNotice.error}
+            onInstall={updateNotice.install}
+            onDismiss={updateNotice.dismiss}
+            margin="0 12px 8px"
+          />
+        )}
+      </AnimatePresence>
 
       <div className="flex-1 overflow-y-auto">
         {error && (
