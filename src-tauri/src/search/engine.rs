@@ -97,6 +97,35 @@ fn file_result(path: String, score: f64) -> SearchResult {
     }
 }
 
+/// Settings key for whether installed applications appear in local results.
+/// Apps stay indexed either way; this only hides them from the overlay.
+pub const SHOW_APP_RESULTS_KEY: &str = "show_app_results";
+
+/// Whether a stored `show_app_results` value means apps should be shown.
+/// Anything other than an explicit "false" (including no value) shows them.
+pub fn show_app_results(value: Option<&str>) -> bool {
+    value != Some("false")
+}
+
+/// How many results to ask the engine for so that `max_results` files are still
+/// available after app rows are removed. App matches are capped per query.
+pub fn search_fetch_limit(max_results: usize) -> usize {
+    max_results.saturating_add(crate::storage::db::APP_SEARCH_LIMIT.max(0) as usize)
+}
+
+/// Drop app rows when apps are hidden, then cap the list at `max_results`.
+pub fn apply_app_visibility(
+    mut results: Vec<SearchResult>,
+    show_apps: bool,
+    max_results: usize,
+) -> Vec<SearchResult> {
+    if !show_apps {
+        results.retain(|r| !matches!(r.result_type, ResultType::App));
+    }
+    results.truncate(max_results);
+    results
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -435,6 +464,50 @@ mod tests {
         assert!(matches!(results[0].result_type, ResultType::App));
         assert_eq!(results[0].name, "VS Code");
         assert!(results.iter().any(|r| r.name == "code_notes.txt"));
+    }
+
+    fn result_of(name: &str, result_type: ResultType) -> SearchResult {
+        SearchResult {
+            name: name.to_string(),
+            path: format!("/x/{name}"),
+            exec: None,
+            result_type,
+            source: ResultSource::LocalFile,
+            score: 1.0,
+            icon_path: None,
+        }
+    }
+
+    #[test]
+    fn show_app_results_defaults_to_shown() {
+        assert!(show_app_results(None));
+        assert!(show_app_results(Some("true")));
+        assert!(!show_app_results(Some("false")));
+    }
+
+    #[test]
+    fn hidden_apps_are_removed_and_files_fill_the_limit() {
+        let mut results = vec![
+            result_of("App One", ResultType::App),
+            result_of("App Two", ResultType::App),
+        ];
+        results.extend((0..5).map(|i| result_of(&format!("file{i}"), ResultType::File)));
+
+        let hidden = apply_app_visibility(results.clone(), false, 3);
+        assert_eq!(hidden.len(), 3);
+        assert!(hidden.iter().all(|r| matches!(r.result_type, ResultType::File)));
+
+        let shown = apply_app_visibility(results, true, 3);
+        assert_eq!(shown.len(), 3);
+        assert!(matches!(shown[0].result_type, ResultType::App));
+    }
+
+    #[test]
+    fn fetch_limit_leaves_room_for_app_rows() {
+        assert_eq!(
+            search_fetch_limit(50),
+            50 + crate::storage::db::APP_SEARCH_LIMIT as usize
+        );
     }
 
     #[tokio::test]

@@ -61,6 +61,9 @@ pub struct FileRow {
     pub is_hidden:     i64,
 }
 
+/// Most application rows a single name search returns.
+pub const APP_SEARCH_LIMIT: i64 = 20;
+
 /// A row in the applications table (a discovered installed application).
 #[derive(Debug, sqlx::FromRow, Clone, serde::Serialize)]
 pub struct AppRow {
@@ -528,6 +531,7 @@ impl Db {
     }
 
     /// Insert or replace a discovered application, keyed on its unique source path.
+    #[cfg(test)]
     pub async fn upsert_app(&self, row: &AppRow) -> Result<(), DbError> {
         sqlx::query(
             "INSERT OR REPLACE INTO applications \
@@ -555,22 +559,82 @@ impl Db {
         Ok(rows)
     }
 
-    /// Substring search over indexed application names, capped at 20 results.
+    /// Substring search over indexed application names, capped at [`APP_SEARCH_LIMIT`].
     pub async fn search_apps_by_name(&self, query: &str) -> Result<Vec<AppRow>, DbError> {
         let rows = sqlx::query_as::<_, AppRow>(
             "SELECT id, name, exec, icon_path, platform, source_path \
-             FROM applications WHERE name LIKE ? ORDER BY name ASC LIMIT 20",
+             FROM applications WHERE name LIKE ? ORDER BY name ASC LIMIT ?",
         )
         .bind(format!("%{}%", query))
+        .bind(APP_SEARCH_LIMIT)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
     }
 
-    /// Remove all indexed applications (called before a fresh app scan).
-    pub async fn clear_apps(&self) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM applications").execute(&self.pool).await?;
-        Ok(())
+    /// Bring the applications table in line with `apps`, keyed on source path.
+    ///
+    /// Rows that are gone are deleted and new or changed rows are written, all
+    /// in one transaction. When nothing differs no write is made at all, so an
+    /// unchanged scan on launch leaves the database file untouched. Returns
+    /// whether anything was written.
+    pub async fn sync_apps(&self, apps: &[AppRow]) -> Result<bool, DbError> {
+        use std::collections::HashMap;
+
+        let existing = self.get_all_apps().await?;
+        let stored: HashMap<&str, &AppRow> =
+            existing.iter().map(|a| (a.source_path.as_str(), a)).collect();
+        let wanted: HashMap<&str, &AppRow> =
+            apps.iter().map(|a| (a.source_path.as_str(), a)).collect();
+
+        let removed: Vec<&str> = stored
+            .keys()
+            .filter(|path| !wanted.contains_key(*path))
+            .copied()
+            .collect();
+        let upserts: Vec<&AppRow> = wanted
+            .values()
+            .filter(|app| match stored.get(app.source_path.as_str()) {
+                Some(old) => {
+                    old.name != app.name
+                        || old.exec != app.exec
+                        || old.icon_path != app.icon_path
+                        || old.platform != app.platform
+                }
+                None => true,
+            })
+            .copied()
+            .collect();
+
+        if removed.is_empty() && upserts.is_empty() {
+            return Ok(false);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        for path in &removed {
+            sqlx::query("DELETE FROM applications WHERE source_path = ?")
+                .bind(path)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for app in &upserts {
+            sqlx::query(
+                "INSERT INTO applications (name, exec, icon_path, platform, source_path) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT(source_path) DO UPDATE SET \
+                   name = excluded.name, exec = excluded.exec, \
+                   icon_path = excluded.icon_path, platform = excluded.platform",
+            )
+            .bind(&app.name)
+            .bind(&app.exec)
+            .bind(&app.icon_path)
+            .bind(&app.platform)
+            .bind(&app.source_path)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Look up the indexed exec string for an application by its source path.

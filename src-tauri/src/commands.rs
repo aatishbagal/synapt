@@ -822,10 +822,22 @@ pub async fn get_app_icon(icon_path: String) -> Result<String, String> {
     Ok(format!("data:{};base64,{}", mime, BASE64.encode(&bytes)))
 }
 
-/// Scan installed applications and repopulate the applications index.
+/// Rescan installed applications and return how many were found.
 #[tauri::command]
 pub async fn trigger_app_scan(state: tauri::State<'_, crate::AppState>) -> Result<usize, String> {
-    crate::search::app_indexer::run_app_scan(&state.db).await.map_err(|e| e.to_string())
+    let outcome = crate::search::app_indexer::run_app_scan(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    if outcome.changed {
+        state.search_engine.invalidate_cache();
+    }
+    Ok(outcome.count)
+}
+
+/// The folders the application scan uses on this OS, each marked with whether it exists.
+#[tauri::command]
+pub fn get_app_scan_locations() -> Vec<crate::search::app_indexer::AppScanLocation> {
+    crate::search::app_indexer::app_scan_locations()
 }
 
 /// Hide the main overlay window.
@@ -843,6 +855,8 @@ pub async fn search_local(
     query: String,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<crate::search::engine::SearchResult>, String> {
+    use crate::search::engine;
+
     let max_results = state
         .db
         .get_setting("max_results")
@@ -850,11 +864,22 @@ pub async fn search_local(
         .map_err(|e| e.to_string())?
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50);
-    state
+    let show_apps = engine::show_app_results(
+        state
+            .db
+            .get_setting(engine::SHOW_APP_RESULTS_KEY)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_deref(),
+    );
+    // Always fetch the same amount so cached results stay valid whichever way
+    // the setting is set, then trim to what the user asked for.
+    let results = state
         .search_engine
-        .search(&query, max_results)
+        .search(&query, engine::search_fetch_limit(max_results))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(engine::apply_app_visibility(results, show_apps, max_results))
 }
 
 /// Search a trusted peer's shared files over the encrypted session channel.
