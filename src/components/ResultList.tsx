@@ -117,7 +117,11 @@ export const ResultList: React.FC<Props> = ({
               <div
                 ref={selected ? selectedRowRef : undefined}
                 onClick={() => onSelect(result)}
-                onMouseEnter={() => onHover(index)}
+                // Mouse movement, not mouseenter, so rows sliding in under a
+                // still pointer do not steal the highlight.
+                onMouseMove={() => {
+                  if (!selected) onHover(index);
+                }}
                 role="option"
                 aria-selected={selected}
                 data-selected={selected}

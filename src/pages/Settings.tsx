@@ -17,6 +17,12 @@ import { EXPERIMENTAL_UI_AVAILABLE } from '../experimental';
 import { WhatsNewModal, WhatsNewEntry } from '../components/WhatsNewModal';
 import { AnimatePresence } from 'motion/react';
 import { describeError } from '../utils/errors';
+import {
+  AUTO_SELECT_KEY,
+  AutoSelectMode,
+  DEFAULT_AUTO_SELECT,
+  parseAutoSelect,
+} from '../utils/selection';
 import { prettyHotkey } from '../utils/hotkey';
 import { useHotkeyRecorder } from '../hooks/useHotkeyRecorder';
 
@@ -167,6 +173,7 @@ export const Settings: React.FC = () => {
   const [notifications, setNotifications] = useState(true);
   const [autostart, setAutostart] = useState(false);
   const [theme, setTheme] = useState('dark');
+  const [autoSelect, setAutoSelect] = useState<AutoSelectMode>(DEFAULT_AUTO_SELECT);
 
   const [history, setHistory] = useState<TransferHistory[]>([]);
   const [ipcStatus, setIpcStatus] = useState<IpcStatus>({
@@ -298,6 +305,7 @@ export const Settings: React.FC = () => {
       setAutoUpdate(settings.auto_update_check !== 'false');
       setCrashReports(settings.crash_reports_enabled !== 'false');
       setDownloadDir(settings.download_dir ?? '');
+      setAutoSelect(parseAutoSelect(settings[AUTO_SELECT_KEY]));
       setHotkey(settings.hotkey ?? 'ctrl+space');
       const t = settings.theme ?? 'dark';
       setTheme(t);
@@ -553,6 +561,11 @@ export const Settings: React.FC = () => {
       setAutostart(!checked);
       fail('preferences', e, 'Could not change the start-on-login setting. Try again.');
     }
+  };
+  const changeAutoSelect = async (value: string) => {
+    const previous = autoSelect;
+    setAutoSelect(parseAutoSelect(value));
+    await savePreference(AUTO_SELECT_KEY, value, () => setAutoSelect(previous));
   };
   const changeTheme = async (value: string) => {
     const previous = theme;
@@ -872,6 +885,24 @@ export const Settings: React.FC = () => {
                 onBlur={saveMaxResults}
               />
             </label>
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col min-w-0">
+                <span className="text-xs" style={{ color: 'var(--text)' }}>Select first result</span>
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  Highlight the top result so Enter runs it without pressing Down.
+                </span>
+              </div>
+              <Select
+                value={autoSelect}
+                options={[
+                  { value: 'any', label: 'Any result' },
+                  { value: 'apps', label: 'Apps only' },
+                  { value: 'off', label: 'Off' },
+                ]}
+                onChange={changeAutoSelect}
+              />
+            </div>
 
             <label className="flex items-center gap-2 cursor-pointer">
               <input
