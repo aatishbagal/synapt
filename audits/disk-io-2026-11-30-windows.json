@@ -1,0 +1,292 @@
+{
+  "date": "2026-11-30",
+  "platform": "windows",
+  "audit": "Synapt v0.6.4 audit, Windows session (machine unused for about 5 months)",
+  "source": {
+    "repo": "synapt",
+    "branch": "audit/v0.6.4",
+    "head_commit": "d7d23c8 docs(audit): add linux disk io audit report",
+    "code_under_test": "177cc61 fix(release): align Tauri 2.12 packages and validate CLI builds (d7d23c8 only adds the Linux report)",
+    "package_json_version": "0.6.2",
+    "v061_fix_present": true,
+    "v061_fix_location": "src-tauri/src/search/indexer.rs:319 should_run_startup_scan, called from src-tauri/src/main.rs:291"
+  },
+  "environment": {
+    "windows_version": "Windows 11 Home Single Language, build 10.0.26300, AMD64, PowerShell 7.6.8",
+    "filesystem": "NTFS (C:, 511 GB, 61.7 GB free at start)",
+    "ssd_or_hdd": "SSD. Two NVMe drives: SAMSUNG MZVLB512HBJQ-000H1 and WD Blue SN5000 500GB, both MediaType SSD",
+    "defender_realtime": true,
+    "antivirus_notes": "Microsoft Defender real-time protection on (AMRunningMode Normal) for every build and run. No exclusions were added during the audit; the existing exclusion list cannot be read without elevation, so it is unknown whether any pre-existing exclusion covers C:/Code-Proj or %APPDATA%/synapt. Defender impact on scan speed was not measured separately.",
+    "webview2_runtime": "155.0.4283.62"
+  },
+  "toolchain_state_before": {
+    "rustc": "1.98.1 (2026-09-01)",
+    "cargo": "1.98.1",
+    "rustup": "1.29.1",
+    "default_host": "x86_64-pc-windows-msvc",
+    "rust_toolchain_toml": "absent, default stable is used",
+    "msvc_build_tools": "missing. vswhere.exe absent, Visual Studio 2019 and 2022 folders empty, no MSVC toolset and no Windows SDK Lib folder. Only VC++ redistributables were installed. A target/debug/synapt.exe from 2026-09-10 shows the tools were present earlier and later removed.",
+    "node": "v22.14.0",
+    "npm": "11.6.4",
+    "git": "2.45.2.windows.1",
+    "sqlite_access": "no sqlite3.exe; Python sqlite3 module (SQLite 3.45.3) used for read-only checks",
+    "core_autocrlf": "true (working tree was clean, no line-ending noise)",
+    "updated": [
+      "rustup self update: 1.29.1 -> 1.29.3 (run by user)",
+      "rustup update stable: 1.98.1 -> 1.100.1 (run by user)",
+      "Build Tools for Visual Studio 2022 17.14.45 with the C++ workload: MSVC 14.44.35207, Windows SDK 10.0.26100.0 (installed by user from an Administrator PowerShell)"
+    ],
+    "not_updated": [
+      "node 22.14.0 meets the >= 18 requirement",
+      "git 2.45.2 works; upgrade optional",
+      "npm notice offered 11.21.3; not applied"
+    ]
+  },
+  "build": {
+    "npm_ci": "pass (148 packages, 0 vulnerabilities, 24 s)",
+    "npm_build": "pass (tsc && vite build, vite 7.3.8, 2034 modules, built in 8.60 s, 18 s wall)",
+    "cargo_build": "pass (debug profile, 241 s wall on first compile after the toolchain update) with 2 dead_code warnings that appear only on Windows",
+    "cargo_test": "pass (144 passed, 0 failed, 0 ignored). Linux ran 153; the 9 missing tests are cfg(target_os = \"linux\") or cfg(unix) tests (app_indexer linux module, ipc server unix tests, autostart, hotkey) that do not compile on Windows. No Windows-only test exists and none failed.",
+    "clippy": "FAIL (cargo clippy -- -D warnings exits 101 with 4 errors, all in Windows-only code)",
+    "clippy_errors": [
+      "dead_code: variant AutostartError::Path is never constructed (src/platform/autostart.rs:14). Only constructed on non-Windows paths.",
+      "dead_code: variant AppIndexError::Parse is never constructed (src/search/app_indexer.rs:42). Only the Linux and macOS discover code builds it.",
+      "clippy::unnecessary_cast: BI_RGB.0 as u32 is already u32 (src/search/app_indexer.rs:389, Windows icon extraction)",
+      "clippy::chunks_exact_to_as_chunks: chunks_exact_mut(4) with a constant size, suggests as_chunks_mut::<4>() (src/search/app_indexer.rs:410, Windows icon extraction)"
+    ],
+    "rustc_version": "1.100.1 (20ddd0171 2026-11-25), same as the Linux session, so the lint failures are caused by Windows-only code paths and not by a newer toolchain",
+    "notes": [
+      "git status stayed clean after npm ci, both builds, test and clippy: target/, node_modules/ and dist/ are ignored.",
+      "Cargo.lock and package-lock.json unchanged.",
+      "Logs: %TEMP%/synapt-npm-ci.log, synapt-npm-build.log, synapt-cargo-build.log, synapt-cargo-test.log, synapt-clippy.log"
+    ]
+  },
+  "code_check": {
+    "data_dir": "dirs::data_dir()/synapt = %APPDATA%/synapt (Roaming), from storage/db.rs:91, search/index.rs:74, crash.rs:61. Confirmed on disk: C:/Users/<user>/AppData/Roaming/synapt holds synapt.db and tantivy_index. App icons go to dirs::cache_dir()/synapt/app-icons = %LOCALAPPDATA%/synapt/app-icons.",
+    "startup_scan_rule": "Decided only by should_run_startup_scan: scan if no tantivy index on disk, or files table empty, or settings.last_full_index missing. No 24-hour staleness rule exists in src-tauri/src.",
+    "batch_size": "WRITE_BATCH_SIZE = 2000 (search/indexer.rs:17); scan writes go through upsert_files in batches of 2000, prune_deleted deletes in chunks of 2000.",
+    "journal_mode": "delete (PRAGMA journal_mode via Python sqlite3 opened with mode=ro on %APPDATA%/synapt/synapt.db). PRAGMA synchronous = 2 (FULL), page_size 4096. Same as Linux; the code sets no pragmas.",
+    "hidden_rule": "is_hidden = file name starts with '.' (indexer.rs:228). The Windows FILE_ATTRIBUTE_HIDDEN and SYSTEM attributes are not consulted.",
+    "differences_from_macos": [
+      "No platform-specific branches in the startup scan decision, batching or DB open code, so the logic is identical to macOS and Linux.",
+      "Data lives in the Roaming profile (%APPDATA%) rather than a local-only location. On this machine that is 263 MB of database plus 23 MB of index.",
+      "Windows app scan recurses into Start Menu Programs folders and reads only .lnk files (see app_scan). macOS reads .app bundles at the top level of /Applications and ~/Applications.",
+      "Hidden-file detection is dot-prefix only, which matches Unix convention but not Windows attributes."
+    ]
+  },
+  "measurement_method": {
+    "sampler": "%TEMP%/io_sample.ps1 -TargetPid <pid>: every 5 s appends ISO time, WriteTransferCount, ReadTransferCount, WriteOperationCount and ReadOperationCount from Get-CimInstance Win32_Process for the app binary (src-tauri/target/debug/synapt.exe, confirmed with (Get-Process synapt).Path, not the npm, tauri-cli or vite wrapper). Summaries by %TEMP%/io_summary.ps1.",
+    "counter_used": "Win32_Process.WriteTransferCount (cumulative bytes since process start)",
+    "scope_caveat": "Only the main Synapt process is measured. Its msedgewebview2.exe child process (WebView2) writes separately and is not included.",
+    "index_snapshots": "%TEMP%/index_snapshot.ps1 records size and mtime of synapt.db and every tantivy_index file plus a SHA-256 of meta.json, before and after each run.",
+    "build_profile": "debug build via npm run tauri dev with RUST_LOG=info, output teed to %TEMP%/synapt-run1.log and synapt-run2.log",
+    "test_folder": "C:/Code-Proj (already configured in the existing database), include_hidden switched from false to true before the Run 1 rescan",
+    "test_folder_size": "553,177 rows after the hidden-on rescan: 485,834 files and 67,343 directories. 394,999 rows under node_modules, 62,899 under target (all inside synapt-dev), 4,547 under .git; together 83.6 percent of rows. 80,712 rows under C:/Code-Proj/synapt-dev."
+  },
+  "counter_caveat": "WriteTransferCount counts bytes passed to all write-type I/O operations of the process, including files, pipes, console, devices and some socket traffic, before the cache manager and filesystem. It is neither the bytes that reached the disk nor the same counter as macOS Activity Monitor Bytes Written or Linux /proc write_bytes. Absolute numbers must not be compared across platforms. Compare ratios: relaunch against the scan run, and idle against zero. Disk effects were cross-checked with file size, mtime and hash snapshots.",
+  "run1_first_launch": {
+    "context": "Not a clean first launch. %APPDATA%/synapt already held a 5-month-old database from v0.5.x (synapt.db 231,370,752 bytes, 491,071 rows, migrations 1 to 4, last written 2026-09-10) and a tantivy_index (16 files, 19,738,029 bytes), with C:/Code-Proj indexed, include_hidden=false and last_full_index set. Nothing was deleted. Run 1 is therefore an update-time launch on old data, followed by a user-triggered hidden-on Rescan (trigger_reindex) as the full-scan measurement, matching the Linux scan_b method.",
+    "update_time_launch": {
+      "migrations_applied": "0005_experimental_ui_setting and 0006_onboarding_complete (settings rows only)",
+      "log_lines_seen": {
+        "existing index found ... skipping startup scan": true,
+        "existing index matches the database ... skipping rebuild": true,
+        "exact_lines": [
+          "indexer: existing index found with 491071 entries; skipping startup scan",
+          "tantivy: existing index matches the database (491071 documents); skipping rebuild"
+        ]
+      },
+      "index_ready": "0.70 s after the indexed_dirs line (15:45:55.989Z to 15:45:56.685Z); about 15.5 s after process start, most of it the full files table load below",
+      "bytes_written": "13.2 MB WriteTransferCount in the first 60 s (13,106,164 B in the sampled window), all of it by the 20 s mark",
+      "index_size_before_after": "tantivy_index unchanged (16 files, 19,738,029 bytes). synapt.db size unchanged, mtime moved to the app scan time.",
+      "slow_startup_query": "SearchEngine::init loaded SELECT ... FROM files ORDER BY name ASC, 491,071 rows in 11.40 s, before the window and network servers started"
+    },
+    "rescan_hidden_on": {
+      "start": "2026-11-30T15:48:54.002Z",
+      "scan_complete": "2026-11-30T15:51:14.804Z",
+      "index_rebuilt": "2026-11-30T15:53:08.888Z",
+      "duration": "140.8 s walk, about 80 s prune (Path::exists on 553,252 rows), about 18 s tantivy rebuild with one merge, two full ORDER BY name loads of 7.9 s each; 254.9 s from scan start to 'index rebuilt after reindex'",
+      "entries": "485,834 files reported by scan; 553,177 rows in files table (485,834 files plus 67,343 directories)",
+      "bytes_written": "265.2 MB WriteTransferCount from 21:18:50 to quiet at about 21:23:05 local (13.31 MB to 278.47 MB)",
+      "peak_write_rate": "7.3 MB/s WriteTransferCount (5 s window ending 21:20:43 local, during the walk)",
+      "write_ops": "106,772 write operations in the window"
+    },
+    "bytes_written": "278.5 MB WriteTransferCount for the whole Run 1 process lifetime",
+    "duration": "about 8 min 11 s process lifetime (21:15:41 to quit at about 21:23:53 local), including about 3 min waiting for the user to start the rescan",
+    "entries": 553177,
+    "db_size": "263,401,472 bytes (251.2 MiB) after the rescan, up from 231,370,752",
+    "tantivy_index_size": "23,123,756 bytes across 22 files (3 segments) after the rescan, up from 19,738,029",
+    "write_ratio": "265.2 MB counted for a 251.2 MiB database plus 22.1 MiB index, about 1.0x of the final on-disk size. The database was updated in place, not created, so this is not directly comparable with the Linux 3.0x from a fresh database.",
+    "log_lines_seen": [
+      "indexed_dirs: 1 directories configured",
+      "indexer: existing index found with 491071 entries; skipping startup scan",
+      "tantivy: existing index matches the database (491071 documents); skipping rebuild",
+      "app_indexer: indexed 269 applications",
+      "indexer: starting full scan over 1 directories",
+      "indexer: scan complete, 485834 files indexed",
+      "WARN sqlx::query slow statement: SELECT path FROM files, 553,252 rows in 1.90 s",
+      "WARN sqlx::query slow statement: SELECT ... FROM files ORDER BY name ASC, 553,177 rows in 7.95 s and again in 7.97 s",
+      "tantivy: 9 segment flushes, one merge into a 461,110-document segment, commit",
+      "tantivy: index rebuilt after reindex"
+    ],
+    "index_size_before_after": "19,738,029 B (16 files) before launch; 23,123,756 B (22 files) after the rescan",
+    "shutdown": "Quit from the tray menu. Process exited cleanly, no synapt.db-journal left behind. Last log line was a WebView2 'Failed to unregister class Chrome_WidgetWin_0. Error = 1412' message, which is harmless.",
+    "crash_log_note": "A crash.log from v0.5.2 (2026-08-30, tao event_loop runner.rs:371 'cannot move state from Destroyed' on Windows) was present before Run 1 and was removed during Run 1 by the app's own dismiss_crash_log command when the previous-crash notice was dismissed in the UI. No new crash.log was written in either run."
+  },
+  "run2_relaunch": {
+    "bytes_written": "13.1 MB WriteTransferCount in the first 60 s (13,105,632 B); all of it by 21:24:40 local, 15 s after start, then only the small idle ticks",
+    "duration": "index_ready 0.74 s after the indexed_dirs line (15:54:34.262Z to 15:54:34.999Z); 9.55 s after process start (21:24:25.44 local), of which 6.40 s is the startup ORDER BY name load of 553,177 rows",
+    "entries": 553177,
+    "log_lines_seen": {
+      "existing index found ... skipping startup scan": true,
+      "existing index matches the database ... skipping rebuild": true,
+      "exact_lines": [
+        "indexer: existing index found with 553177 entries; skipping startup scan",
+        "tantivy: existing index matches the database (553177 documents); skipping rebuild"
+      ]
+    },
+    "index_size_before_after": "23,123,756 B (22 files) before and after; every tantivy file has the same size and mtime, meta.json SHA-256 unchanged",
+    "db_changes": "synapt.db size unchanged, mtime moved from 21:23:08 to 21:24:36 local, which is the app scan time ('app_indexer: indexed 269 applications' at 15:54:36.643Z)",
+    "ratio_to_scan": "Relaunch first 60 s / hidden-on rescan = 13.1 / 265.2 = 4.9 percent. Linux: 11.2 / 459.2 = 2.4 percent.",
+    "comparison_to_macos": "macOS reference about 0.3 s and 0.01 GB. Windows: 0.74 s from the index task start to index_ready and 13.1 MB counted. Both well below a scan, in line with the fix. Absolute bytes are not comparable (see counter_caveat), and the measurement start points differ from the macOS method.",
+    "unattributed_startup_writes": "The 13.1 MB counted at each launch was not traced to a specific writer. It falls in the window that contains the app scan (269 per-row autocommit transactions with journal_mode=delete and synchronous=FULL, as described in the Linux report) but also database open, migrations check and webview setup. Not separately measured."
+  },
+  "run3_idle": {
+    "bytes_written": "3,136 B WriteTransferCount over 61 s (28 write operations, about 112 B each); 0 bytes of file change",
+    "duration": "61 s (21:25:47 to 21:26:48 local), app idle after Run 2",
+    "entries": 553177,
+    "log_lines_seen": [],
+    "index_size_before_after": "23,123,756 B before and after; all tantivy file sizes, mtimes and the meta.json hash identical",
+    "db_changes": "none (size and mtime unchanged)",
+    "residual_counter_note": "The small counter ticks match the LAN discovery broadcast, a UDP send_to on port 42099 every 5 s (network/discovery.rs:22 and :130), about 12 sends in the window. Socket sends are not disk writes. The attribution comes from code reading and timing, not from a per-handle trace.",
+    "comparison_to_macos": "Matches macOS: no disk writes and no index size change while idle. Ratio idle/relaunch = 3,136 B / 13.1 MB, about 0.02 percent, all of it non-disk."
+  },
+  "windows_specific_findings": [
+    {
+      "id": "clippy_fails_on_windows",
+      "finding": "cargo clippy -- -D warnings fails on Windows with 4 errors in Windows-only code paths (two dead_code variants, unnecessary_cast and chunks_exact_to_as_chunks in the Windows icon extraction). The same toolchain passes on Linux, so CI that only lints on Linux or macOS will not catch this. cargo build also prints the two dead_code warnings.",
+      "evidence": "%TEMP%/synapt-clippy.log; src/platform/autostart.rs:14, src/search/app_indexer.rs:42, :389, :410"
+    },
+    {
+      "id": "data_in_roaming_profile",
+      "finding": "The SQLite database (263 MB here) and the tantivy index (23 MB) live under %APPDATA% (Roaming) because dirs::data_dir() maps to FOLDERID_RoamingAppData on Windows. On a domain machine with roaming profiles this data would be copied at sign-in and sign-out. Both are rebuildable caches tied to this machine's file paths, so the Local profile (dirs::data_local_dir()) is the conventional location. App icons already use %LOCALAPPDATA%.",
+      "evidence": "storage/db.rs:91, search/index.rs:74; dir listing of C:/Users/<user>/AppData/Roaming/synapt"
+    },
+    {
+      "id": "hidden_attribute_ignored",
+      "finding": "Hidden detection is name-prefix only. Files and folders with the Windows Hidden or System attribute (desktop.ini, Thumbs.db, $RECYCLE.BIN and similar) are indexed even when include_hidden is false, and are not flagged is_hidden. Children of a dot folder such as .git are stored with is_hidden=0; only 3,879 of 553,177 rows are flagged.",
+      "evidence": "search/indexer.rs:228; COUNT by is_hidden"
+    },
+    {
+      "id": "startup_full_table_load",
+      "finding": "Every launch runs SELECT ... FROM files ORDER BY name ASC over the whole table in SearchEngine::init before setup completes: 11.40 s for 491,071 rows on the update-time launch and 6.40 s for 553,177 rows on relaunch (debug build, Defender on). This dominates time to index_ready on Windows even though the scan is skipped. After a rescan the same load runs twice back to back (7.95 s and 7.97 s), as on Linux.",
+      "evidence": "WARN sqlx::query lines in %TEMP%/synapt-run1.log and synapt-run2.log"
+    },
+    {
+      "id": "slow_prune_after_rescan",
+      "finding": "prune_deleted after the rescan took about 80 s: it loads all 553,252 paths and calls Path::exists on each one serially. With Defender real-time protection on this is a large share of the 255 s rescan. Not split out from Defender cost.",
+      "evidence": "log gap between 'SELECT path FROM files' at 15:51:16.7Z and the next ORDER BY load starting at about 15:52:32Z"
+    },
+    {
+      "id": "tray_and_shutdown",
+      "finding": "Exactly one tray icon (confirmed by the user). Quit from the tray menu exited cleanly with no journal file left and no new crash.log. The v0.5.2 tao 'cannot move state from Destroyed' quit panic did not recur in Run 1.",
+      "evidence": "user observation; %APPDATA%/synapt listing after quit"
+    },
+    {
+      "id": "file_watcher_and_timers",
+      "finding": "No file watcher: the crate has no notify dependency and no ReadDirectoryChangesW use. Periodic work found: LAN discovery broadcast every 5 s (UDP socket only) and a one-shot update check 15 s after launch. Idle Run 3 produced no file changes.",
+      "evidence": "Cargo.toml, main.rs:248, network/discovery.rs:22, run3_idle snapshots, Get-NetUDPEndpoint shows only UDP 0.0.0.0:42099"
+    },
+    {
+      "id": "antivirus",
+      "finding": "Defender real-time protection stayed on for all runs. The rescan walked 553,177 entries in 140.8 s. Whether Defender visibly slowed it cannot be stated from these measurements because no run without Defender was made.",
+      "evidence": "Get-MpComputerStatus RealTimeProtectionEnabled = True"
+    },
+    {
+      "id": "app_scan_every_launch",
+      "finding": "The app scan runs on every launch (269 apps here, icons served from the fresh cache, 0 icons extracted) and rewrites the applications table, so synapt.db mtime changes on every launch. Same shared code as the Linux report's finding.",
+      "evidence": "src/search/app_indexer.rs:47; db mtime in before-run2 vs after-run3 snapshots"
+    },
+    {
+      "id": "add_folder_does_not_record_full_scan",
+      "finding": "Confirmed by code reading on this checkout, same as Linux: add_indexed_dir runs run_full_scan over all configured directories (not only the new one), does not prune, and never writes settings.last_full_index. Not reproduced here because the test used trigger_reindex.",
+      "evidence": "src/commands.rs:645-679"
+    }
+  ],
+  "app_scan": {
+    "dirs_scanned": [
+      "dirs::data_dir()/Microsoft/Windows/Start Menu/Programs = %APPDATA%/Microsoft/Windows/Start Menu/Programs (recursive)",
+      "C:/ProgramData/Microsoft/Windows/Start Menu/Programs (hard-coded path, recursive)"
+    ],
+    "file_types_read": ".lnk only. 8 .url files in the same folders are skipped.",
+    "rows_in_db": 269,
+    "distinct_names_in_db": 260,
+    "lnk_files_on_disk": "269 (99 per-user, 170 system). Every .lnk becomes one row; 9 shortcut names occur twice and produce duplicate entries.",
+    "start_apps_total": 318,
+    "start_apps_not_covered": "75 Get-StartApps entries have no .lnk with the same name: 56 packaged apps, 8 URL shortcuts, 7 system tools listed by known-folder GUID paths (Magnifier, Voice access, Live captions, Recovery Drive, Windows Memory Diagnostic, Defragment and Optimize Drives, plus iCUE under a ProgramFiles GUID), 2 WSL distributions (kali-linux, Ubuntu-24.04, Microsoft.AutoGenerated IDs), Windows Tools and Flowframes. The GUID-path system tools may still have a .lnk under a different file name; matching was by display name only.",
+    "store_apps_found": 56,
+    "store_app_families": 50,
+    "store_apps_in_table": 0,
+    "store_apps_examples": "Calculator, Microsoft Store, Terminal, Notepad, Settings, Photos, Paint, Snipping Tool, Camera, Clock, Outlook, Xbox, Python 3.12/3.13, NVIDIA Control Panel, iCloud. Each was checked and is absent from the applications table.",
+    "conclusion": "Confirms the gap in the 0.6.3 caption. Microsoft Store and other MSIX-packaged apps have an AppUserModelID rather than a .lnk in the Start Menu folders, so the Windows app scan never sees them. On this machine 56 launchable Start entries (50 package families) are missing, including core inbox apps such as Calculator, Settings, Terminal and Notepad."
+  },
+  "optional_v060_baseline": "Skipped (default). Not built or measured.",
+  "verdict": {
+    "value": "partial",
+    "summary": "The v0.6.1 fix holds on Windows for the path it targets. Both the update-time launch on a 5-month-old database and the relaunch after a hidden-on rescan skipped the startup scan and the tantivy rebuild, reaching index_ready 0.70 s and 0.74 s after the index task started. Each launch counted about 13 MB against 265 MB for a full rescan, and idle produced no file changes. Partial for the same shared reason as Linux: add_indexed_dir does not record last_full_index. On Windows, time to index_ready after process start is still 9.5 to 15.5 s because of the full ORDER BY name table load in SearchEngine::init. That is a startup latency problem, not a disk-write problem."
+  },
+  "recommended_fixes": [
+    {
+      "priority": 1,
+      "title": "Fix the Windows clippy failures and lint on Windows in CI",
+      "detail": "Gate AutostartError::Path and AppIndexError::Parse with cfg(not(target_os = \"windows\")) or allow dead_code on those variants; drop the redundant cast at app_indexer.rs:389; replace chunks_exact_mut(4) with as_chunks_mut::<4>() at :410. Add a windows-latest clippy job so Windows-only code is linted."
+    },
+    {
+      "priority": 2,
+      "title": "Record last_full_index after add_indexed_dir completes",
+      "detail": "Same as the Linux report priority 1. Also consider scanning only the newly added directory and running prune_deleted there, since it currently rescans every configured directory."
+    },
+    {
+      "priority": 3,
+      "title": "Index packaged (Store/MSIX) apps on Windows",
+      "detail": "Enumerate the shell AppsFolder (shell:AppsFolder via IShellItem / SHGetKnownFolderItem with FOLDERID_AppsFolder) or Windows.Management.Deployment.PackageManager for the current user, store the AppUserModelID as exec, and launch through IApplicationActivationManager::ActivateApplication or explorer.exe shell:AppsFolder\\<AUMID>. Deduplicate against .lnk entries by AUMID or target. Feeds the planned 0.6.3 work."
+    },
+    {
+      "priority": 4,
+      "title": "Move the database and index to the Local profile on Windows",
+      "detail": "Use dirs::data_local_dir() for synapt.db and tantivy_index on Windows, with a one-time move from %APPDATA%/synapt on first launch after upgrade. Keep small user settings in Roaming if roaming them is wanted."
+    },
+    {
+      "priority": 5,
+      "title": "Avoid the full ORDER BY name table load on startup",
+      "detail": "Build the trie lazily or in the background after index_ready, stream rows without ORDER BY and sort in memory if order matters, or persist the trie. Share one load between trie and other consumers after a rescan instead of loading twice."
+    },
+    {
+      "priority": 6,
+      "title": "Respect Windows hidden and system attributes",
+      "detail": "On Windows treat FILE_ATTRIBUTE_HIDDEN or FILE_ATTRIBUTE_SYSTEM (std::os::windows::fs::MetadataExt::file_attributes) as hidden in addition to the dot prefix, and propagate is_hidden to children of hidden folders."
+    },
+    {
+      "priority": 7,
+      "title": "Make the app scan a single transaction and skip unchanged results",
+      "detail": "Same as the Linux report priority 2. With 269 apps on this machine that is 270 journaled, fsynced transactions per launch. Also deduplicate the 9 duplicate shortcut names and consider indexing .url shortcuts."
+    },
+    {
+      "priority": 8,
+      "title": "Speed up prune_deleted",
+      "detail": "Prune during the walk (mark rows seen in this scan and delete the rest per directory) instead of a separate Path::exists pass over every row, which took about 80 s here with Defender on."
+    },
+    {
+      "priority": 9,
+      "title": "Default ignore list when hidden files are on",
+      "detail": "Same as the Linux report priority 5: node_modules, target and .git made up 83.6 percent of rows here."
+    }
+  ],
+  "artifacts": {
+    "logs": ["%TEMP%/synapt-run1.log", "%TEMP%/synapt-run2.log", "%TEMP%/synapt-npm-ci.log", "%TEMP%/synapt-npm-build.log", "%TEMP%/synapt-cargo-build.log", "%TEMP%/synapt-cargo-test.log", "%TEMP%/synapt-clippy.log"],
+    "samples": ["%TEMP%/synapt-run1.io", "%TEMP%/synapt-run2.io"],
+    "snapshots": ["%TEMP%/synapt-snapshot-before-run1.txt", "%TEMP%/synapt-snapshot-after-run1-launch.txt", "%TEMP%/synapt-snapshot-after-run1-scan.txt", "%TEMP%/synapt-snapshot-before-run2.txt", "%TEMP%/synapt-snapshot-before-run3.txt", "%TEMP%/synapt-snapshot-after-run3.txt"],
+    "helpers": ["%TEMP%/io_sample.ps1", "%TEMP%/io_summary.ps1", "%TEMP%/index_snapshot.ps1", "%TEMP%/synapt-store-probe.py"],
+    "app_inventory": "%TEMP%/synapt-startapps-not-covered.txt"
+  }
+}
