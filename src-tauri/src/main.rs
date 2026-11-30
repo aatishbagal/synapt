@@ -254,8 +254,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let se_for_apps = Arc::clone(&search_engine);
             tokio::spawn(async move {
                 commands::log_memory_snapshot("before app scan", &se_for_apps);
-                if let Err(e) = search::app_indexer::run_app_scan(&db_for_apps).await {
-                    tracing::warn!("app scan failed: {}", e);
+                match search::app_indexer::run_app_scan(&db_for_apps).await {
+                    // Cached queries may predate the new apps, so drop them.
+                    Ok(outcome) if outcome.changed => se_for_apps.invalidate_cache(),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("app scan failed: {}", e),
                 }
                 commands::log_memory_snapshot("after app scan", &se_for_apps);
             });
@@ -399,6 +402,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::dirs_indexed,
             commands::get_app_icon,
             commands::trigger_app_scan,
+            commands::get_app_scan_locations,
+            commands::get_app_index_summary,
             commands::hide_window,
             commands::get_crash_log_path,
             commands::is_first_launch,
