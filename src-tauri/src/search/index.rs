@@ -179,7 +179,7 @@ impl FileIndex {
         let searcher = self.reader.searcher();
         let parser = QueryParser::for_index(&self.index, vec![self.schema.name]);
         let query = parser.parse_query(cleaned.trim())?;
-        let top = searcher.search(&query, &TopDocs::with_limit(limit))?;
+        let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
         let mut out = Vec::with_capacity(top.len());
         for (_score, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
@@ -205,7 +205,7 @@ impl FileIndex {
         let pattern = format!(".*{}.*", escape_regex(&trimmed));
         let query = RegexQuery::from_pattern(&pattern, self.schema.name_raw)?;
         let searcher = self.reader.searcher();
-        let top = searcher.search(&query, &TopDocs::with_limit(limit))?;
+        let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
         let mut out = Vec::with_capacity(top.len());
         for (_score, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;

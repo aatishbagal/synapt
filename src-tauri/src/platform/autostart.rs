@@ -10,6 +10,8 @@ use thiserror::Error;
 pub enum AutostartError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// Only constructed on Linux and macOS, where auto-start writes a file.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     #[error("path error: {0}")]
     Path(String),
     /// Only constructed on targets other than Linux, Windows, and macOS.

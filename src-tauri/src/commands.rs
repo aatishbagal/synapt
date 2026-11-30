@@ -611,23 +611,14 @@ pub async fn trigger_reindex(
     let total = crate::search::indexer::run_full_scan(&state.db, include_hidden, &app, &state.is_indexing)
         .await
         .map_err(|e| e.to_string())?;
-    let rebuilt = async {
-        crate::search::indexer::prune_deleted(&state.db).await.map_err(|e| e.to_string())?;
-        state.file_index.rebuild_from_db(&state.db).await.map_err(|e| e.to_string())?;
-        state.search_engine.rebuild().await.map_err(|e| e.to_string())?;
-        Ok::<(), String>(())
-    }
-    .await;
+    let rebuilt =
+        crate::search::indexer::complete_full_scan(&state.db, &state.file_index, &state.search_engine).await;
     if let Err(e) = rebuilt {
         crate::search::indexer::finish_err(&app, &state.is_indexing, e.clone());
         return Err(e);
     }
     tracing::info!("tantivy: index rebuilt after reindex");
     state.index_ready.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = state
-        .db
-        .set_setting("last_full_index", &chrono::Utc::now().timestamp().to_string())
-        .await;
     crate::search::indexer::finish_ok(&app, &state.is_indexing, total);
     Ok(total)
 }
@@ -663,12 +654,10 @@ pub async fn add_indexed_dir(
     let total = crate::search::indexer::run_full_scan(&state.db, include_hidden, &app, &state.is_indexing)
         .await
         .map_err(|e| e.to_string())?;
-    let rebuilt = async {
-        state.file_index.rebuild_from_db(&state.db).await.map_err(|e| e.to_string())?;
-        state.search_engine.rebuild().await.map_err(|e| e.to_string())?;
-        Ok::<(), String>(())
-    }
-    .await;
+    // The scan covered every indexed folder, so it counts as a full scan and
+    // the next launch can reuse the index.
+    let rebuilt =
+        crate::search::indexer::complete_full_scan(&state.db, &state.file_index, &state.search_engine).await;
     if let Err(e) = rebuilt {
         crate::search::indexer::finish_err(&app, &state.is_indexing, e.clone());
         return Err(e);
@@ -678,13 +667,21 @@ pub async fn add_indexed_dir(
     Ok(())
 }
 
-/// Remove a directory from the search index. Indexed files are pruned on next scan.
+/// Remove a directory from the search index and drop its files from results.
 #[tauri::command]
 pub async fn remove_indexed_dir(
     path: String,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
     state.db.remove_indexed_dir(&path).await.map_err(|e| e.to_string())?;
+    let removed = crate::search::indexer::prune_removed_dir(&state.db, &path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if removed > 0 {
+        state.file_index.rebuild_from_db(&state.db).await.map_err(|e| e.to_string())?;
+        state.search_engine.rebuild().await.map_err(|e| e.to_string())?;
+        tracing::info!(removed, "indexer: removed folder's files from the index");
+    }
     Ok(())
 }
 

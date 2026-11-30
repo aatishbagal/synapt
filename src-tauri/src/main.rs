@@ -342,9 +342,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ready.store(true, std::sync::atomic::Ordering::Relaxed);
                 commands::log_memory_snapshot("index ready", &se);
                 if needs_scan {
-                    let _ = db4
-                        .set_setting("last_full_index", &chrono::Utc::now().timestamp().to_string())
-                        .await;
+                    if let Err(e) = search::indexer::record_full_scan(&db4).await {
+                        tracing::warn!("indexer: could not record the completed scan: {}", e);
+                    }
                     search::indexer::finish_ok(&handle3, &indexing, total);
                 }
             });
