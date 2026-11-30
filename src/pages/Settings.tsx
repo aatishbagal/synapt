@@ -96,7 +96,19 @@ const activeToggle: React.CSSProperties = {
 };
 
 /// Settings sections that can report a failed action next to where it happened.
-type SectionKey = 'device' | 'trusted' | 'shared' | 'indexed' | 'preferences' | 'about';
+type SectionKey = 'device' | 'trusted' | 'shared' | 'indexed' | 'apps' | 'preferences' | 'about';
+
+/// A folder the application scan uses, as returned by get_app_scan_locations.
+interface AppScanLocation {
+  path: string;
+  exists: boolean;
+}
+
+/// Application index details, as returned by get_app_index_summary.
+interface AppIndexSummary {
+  count: number;
+  store_apps_excluded: boolean;
+}
 
 /// An update offered by the endpoint, as returned by the check_for_update command.
 interface UpdateInfo {
@@ -132,6 +144,9 @@ function updateStatusLabel(state: UpdateState): string {
   }
 }
 
+/// Settings key for showing installed apps in search results (on unless "false").
+const SHOW_APP_RESULTS_KEY = 'show_app_results';
+
 const itemCard: React.CSSProperties = {
   backgroundColor: 'var(--surface)',
   border: '1px solid var(--border)',
@@ -163,6 +178,12 @@ export const Settings: React.FC = () => {
   const [rescanning, setRescanning] = useState(false);
   const [indexStatus, setIndexStatus] = useState<string | null>(null);
   const [indexActive, setIndexActive] = useState(false);
+
+  const [showApps, setShowApps] = useState(true);
+  const [appLocations, setAppLocations] = useState<AppScanLocation[]>([]);
+  const [appCount, setAppCount] = useState<number | null>(null);
+  const [storeAppsExcluded, setStoreAppsExcluded] = useState(false);
+  const [appRescanning, setAppRescanning] = useState(false);
 
   const [hotkey, setHotkey] = useState('ctrl+space');
   const shortcut = useHotkeyInfo();
@@ -306,6 +327,14 @@ export const Settings: React.FC = () => {
       setCrashReports(settings.crash_reports_enabled !== 'false');
       setDownloadDir(settings.download_dir ?? '');
       setAutoSelect(parseAutoSelect(settings[AUTO_SELECT_KEY]));
+      setShowApps(settings[SHOW_APP_RESULTS_KEY] !== 'false');
+
+      setAppLocations(await invoke<AppScanLocation[]>('get_app_scan_locations').catch(() => []));
+      const summary = await invoke<AppIndexSummary>('get_app_index_summary').catch(() => null);
+      if (summary) {
+        setAppCount(summary.count);
+        setStoreAppsExcluded(summary.store_apps_excluded);
+      }
       setHotkey(settings.hotkey ?? 'ctrl+space');
       const t = settings.theme ?? 'dark';
       setTheme(t);
@@ -518,6 +547,30 @@ export const Settings: React.FC = () => {
     await invoke('trigger_reindex').catch(e => fail('indexed', e, 'Could not start the rescan. Try again.'));
     await loadIndexedDirs();
     setRescanning(false);
+  };
+
+  // --- Applications ---
+  const toggleShowApps = async (checked: boolean) => {
+    setShowApps(checked);
+    clearError('apps');
+    try {
+      await invoke('set_setting', { key: SHOW_APP_RESULTS_KEY, value: String(checked) });
+    } catch (e) {
+      setShowApps(!checked);
+      fail('apps', e, 'Could not save this setting. Try again.');
+    }
+  };
+  const rescanApps = async () => {
+    setAppRescanning(true);
+    clearError('apps');
+    try {
+      setAppCount(await invoke<number>('trigger_app_scan'));
+      setAppLocations(await invoke<AppScanLocation[]>('get_app_scan_locations').catch(() => []));
+    } catch (e) {
+      fail('apps', e, 'Could not rescan applications. Try again.');
+    } finally {
+      setAppRescanning(false);
+    }
   };
 
   // --- Hotkey recording ---
@@ -826,7 +879,57 @@ export const Settings: React.FC = () => {
           <p className="text-xs" style={{ color: 'var(--muted)' }}>These directories are indexed for local file search.</p>
         </Section>
 
-        {/* 6. Hotkey */}
+        {/* 6. Applications */}
+        <Section
+          title="Applications"
+          error={sectionErrors.apps}
+          action={
+            <button onClick={rescanApps} disabled={appRescanning} className="btn btn-secondary">
+              {appRescanning ? 'Scanning...' : 'Rescan applications'}
+            </button>
+          }
+        >
+          <div className="flex flex-col gap-3 px-3 py-2 rounded" style={itemCard}>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showApps}
+                onChange={e => toggleShowApps(e.target.checked)}
+                style={{ accentColor: 'var(--accent)' }}
+              />
+              <span className="text-xs" style={{ color: 'var(--text)' }}>Show apps in results</span>
+            </label>
+            <div className="flex flex-col gap-1">
+              <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                {appCount === null
+                  ? 'Installed apps are found automatically in:'
+                  : `${appCount.toLocaleString()} ${appCount === 1 ? 'app' : 'apps'} found in:`}
+              </p>
+              <ul className="flex flex-col gap-1">
+                {appLocations.map(loc => (
+                  <li
+                    key={loc.path}
+                    className="text-xs break-all"
+                    style={{ color: loc.exists ? 'var(--text)' : 'var(--muted)', fontFamily: 'monospace' }}
+                  >
+                    {loc.path}
+                    {!loc.exists && ' (not found)'}
+                  </li>
+                ))}
+              </ul>
+              {storeAppsExcluded && (
+                <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  Microsoft Store apps are not included yet.
+                </p>
+              )}
+            </div>
+          </div>
+          <p className="text-xs" style={{ color: 'var(--muted)' }}>
+            Apps are always indexed. Turn this off to leave them out of search results.
+          </p>
+        </Section>
+
+        {/* 7. Hotkey */}
         <Section title="Hotkey">
           <div className="flex items-center justify-between px-3 py-2" style={itemCard}>
             <p className="text-xs" style={{ color: 'var(--text)', fontFamily: 'monospace' }}>
@@ -859,7 +962,7 @@ export const Settings: React.FC = () => {
           )}
         </Section>
 
-        {/* 7. Preferences */}
+        {/* 8. Preferences */}
         <Section title="Preferences" error={sectionErrors.preferences}>
           <div className="flex flex-col gap-3 px-3 py-2 rounded" style={itemCard}>
             <div className="flex items-center justify-between gap-2">
@@ -949,7 +1052,7 @@ export const Settings: React.FC = () => {
           </div>
         </Section>
 
-        {/* 8. Transfer History */}
+        {/* 9. Transfer History */}
         <Section title="Transfers">
           <button
             type="button"
@@ -964,7 +1067,7 @@ export const Settings: React.FC = () => {
           </button>
         </Section>
 
-        {/* 9. About */}
+        {/* 10. About */}
         <Section title="About" error={sectionErrors.about}>
           <div className="flex flex-col gap-1 px-3 py-2 rounded" style={itemCard}>
             <p className="text-[13px] font-medium" style={{ color: 'var(--text)' }}>Synapt</p>

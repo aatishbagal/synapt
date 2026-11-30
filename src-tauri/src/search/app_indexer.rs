@@ -883,24 +883,23 @@ mod tests {
         assert!(db.sync_apps(&first).await.unwrap(), "first sync must write");
         assert!(!db.sync_apps(&first).await.unwrap(), "unchanged sync must not write");
 
-        let ids_before: Vec<i64> = db.get_all_apps().await.unwrap().iter().map(|a| a.id).collect();
+        let ids_by_path = |rows: &[AppRow]| {
+            rows.iter()
+                .map(|a| (a.source_path.clone(), a.id))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let ids_before = ids_by_path(&db.get_all_apps().await.unwrap());
         let renamed = vec![app("/A/One.app", "One Renamed"), app("/A/Two.app", "Two")];
         assert!(db.sync_apps(&renamed).await.unwrap());
         let rows = db.get_all_apps().await.unwrap();
-        let ids_after: Vec<i64> = {
-            let mut by_path: Vec<_> = rows.iter().map(|a| (a.source_path.clone(), a.id)).collect();
-            by_path.sort();
-            by_path.into_iter().map(|(_, id)| id).collect()
-        };
-        let mut sorted_before = ids_before.clone();
-        sorted_before.sort();
-        assert_eq!(ids_after, sorted_before, "an update keeps row ids");
+        assert_eq!(ids_by_path(&rows), ids_before, "an update keeps row ids");
         assert!(rows.iter().any(|a| a.name == "One Renamed"));
 
         let removed = vec![app("/A/Two.app", "Two")];
         assert!(db.sync_apps(&removed).await.unwrap());
         let rows = db.get_all_apps().await.unwrap();
         assert_eq!(rows.len(), 1);
+        assert_eq!(db.count_apps().await.unwrap(), 1);
         assert_eq!(rows[0].source_path, "/A/Two.app");
     }
 

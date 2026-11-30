@@ -834,6 +834,28 @@ pub async fn trigger_app_scan(state: tauri::State<'_, crate::AppState>) -> Resul
     Ok(outcome.count)
 }
 
+/// What Settings shows about the application index.
+#[derive(serde::Serialize)]
+pub struct AppIndexSummary {
+    /// Applications currently in the index.
+    pub count: i64,
+    /// True on Windows, where the scan reads Start Menu shortcuts only and so
+    /// cannot see Microsoft Store apps.
+    pub store_apps_excluded: bool,
+}
+
+/// How many applications are indexed, and whether Store apps are left out on this OS.
+#[tauri::command]
+pub async fn get_app_index_summary(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<AppIndexSummary, String> {
+    let count = state.db.count_apps().await.map_err(|e| e.to_string())?;
+    Ok(AppIndexSummary {
+        count,
+        store_apps_excluded: cfg!(target_os = "windows"),
+    })
+}
+
 /// The folders the application scan uses on this OS, each marked with whether it exists.
 #[tauri::command]
 pub fn get_app_scan_locations() -> Vec<crate::search::app_indexer::AppScanLocation> {

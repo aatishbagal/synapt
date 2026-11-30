@@ -548,6 +548,14 @@ impl Db {
         Ok(())
     }
 
+    /// Number of indexed applications.
+    pub async fn count_apps(&self) -> Result<i64, DbError> {
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM applications")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
     /// Return every indexed application ordered by name.
     pub async fn get_all_apps(&self) -> Result<Vec<AppRow>, DbError> {
         let rows = sqlx::query_as::<_, AppRow>(

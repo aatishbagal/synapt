@@ -403,6 +403,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_app_icon,
             commands::trigger_app_scan,
             commands::get_app_scan_locations,
+            commands::get_app_index_summary,
             commands::hide_window,
             commands::get_crash_log_path,
             commands::is_first_launch,
