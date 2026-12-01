@@ -1,0 +1,256 @@
+{
+  "date": "2026-11-30",
+  "report_file_date_note": "File name uses the planned audit date 2026-11-29 from the audit spec; measurements were taken on 2026-11-30.",
+  "platform": "linux",
+  "audit": "Synapt v0.6.4 audit, Linux session (clean Arch install)",
+  "source": {
+    "repo": "synapt",
+    "branch": "audit/v0.6.4",
+    "base": "dev",
+    "head_commit": "177cc61 fix(release): align Tauri 2.12 packages and validate CLI builds",
+    "package_json_version": "0.6.2",
+    "v061_fix_present": true,
+    "v061_fix_location": "src-tauri/src/search/indexer.rs:319 should_run_startup_scan, called from src-tauri/src/main.rs:291"
+  },
+  "environment": {
+    "distro": "Arch Linux",
+    "kernel": "7.3.6-arch1-1",
+    "desktop": "GNOME",
+    "session_type": "wayland",
+    "filesystem": "btrfs (subvol /@home, compress=zstd:3, ssd, discard=async, space_cache=v2)",
+    "rotational": false,
+    "disks": "nvme0n1 SAMSUNG MZVLB512HBJQ-000H1 (ROTA 0), nvme1n1 WD Blue SN5000 500GB (ROTA 0, holds /home)",
+    "toolchain": {
+      "rustc": "1.100.1 (stable, no rust-toolchain.toml in repo)",
+      "cargo": "1.100.1",
+      "node": "v26.13.1",
+      "npm": "12.2.3",
+      "webkit2gtk_4_1": "2.54.3",
+      "gtk3": "3.24.52",
+      "libayatana_appindicator": "0.6.1"
+    },
+    "gnome_appindicator_extension_enabled": false
+  },
+  "build": {
+    "npm_build": "pass (tsc && vite build, 2034 modules, built in 3.02 s)",
+    "cargo_build": "pass (debug profile, 111 s wall time on first compile)",
+    "cargo_test": "pass (153 passed, 0 failed, 0 ignored)",
+    "clippy": "pass (cargo clippy -- -D warnings, no lints)",
+    "notes": [
+      "Only warning in build and clippy: future-incompatibility notice from dependency proc-macro-error2 v2.0.1.",
+      "npm 12 blocked the esbuild@0.28.2 postinstall script (allowScripts policy). esbuild still works because the @esbuild/linux-x64 platform package supplies the binary; vite build and tauri dev both succeeded.",
+      "git status stayed clean after npm ci, build, test and clippy: target/ and node_modules/ are ignored.",
+      "package.json still reports version 0.6.2 on dev while this audit is labelled v0.6.4."
+    ]
+  },
+  "code_check": {
+    "data_dir": "dirs::data_dir()/synapt = /home/<user>/.local/share/synapt (storage/db.rs:91, search/index.rs:74, crash.rs:61). Confirmed on disk.",
+    "startup_scan_rule": "Decided only by should_run_startup_scan: scan if no tantivy index on disk, or files table empty, or settings.last_full_index missing. No 24-hour staleness rule exists anywhere in src-tauri/src.",
+    "batch_size": "WRITE_BATCH_SIZE = 2000 (search/indexer.rs:17); scan writes go through Db::upsert_files in batches of 2000, prune_deleted deletes in chunks of 2000.",
+    "journal_mode": "delete (PRAGMA journal_mode read with sqlite3 -readonly). PRAGMA synchronous = 2 (FULL), page_size 4096. The code sets no pragmas; the vendored sqlx-sqlite leaves journal_mode and synchronous at SQLite defaults.",
+    "tantivy": "MmapDirectory under data_dir/synapt/tantivy_index; one long-lived IndexWriter; rebuild_from_db does delete_all_documents plus add plus a single commit.",
+    "differences_from_macos": [
+      "No platform-specific branches exist in the startup scan decision, batching or DB open code, so the logic is identical to macOS.",
+      "Filesystem differs: home is btrfs (copy-on-write, zstd compression) instead of APFS. With journal_mode=delete and synchronous=FULL every transaction creates, fsyncs and deletes synapt.db-journal, which costs extra metadata writes on a CoW filesystem.",
+      "Linux app scan reads only two .desktop directories (see app_scan)."
+    ]
+  },
+  "measurement_method": {
+    "sampler": "/tmp/io_sample.sh: every 5 s appends epoch, ISO time, write_bytes and wchar from /proc/PID/io of the app binary (target/debug/synapt, confirmed with ps, not the npm, tauri-cli or vite wrapper).",
+    "write_bytes": "Bytes the process caused to be sent to the block layer. Closest match to Activity Monitor Bytes Written. Reported as the primary number.",
+    "wchar": "Bytes passed to write-family syscalls, including sockets and pipes, before page cache and filesystem effects.",
+    "scope_caveat": "Only the main Synapt process is measured. WebKitWebProcess and WebKitNetworkProcess are separate processes and are not included.",
+    "build_profile": "debug build via npm run tauri dev with RUST_LOG=info",
+    "test_folder": "/home/<user> (whole home directory), include_hidden = true",
+    "test_folder_size": "about 241,805 filesystem entries, 170 GB on disk (find -xdev); roughly one third of the 741k entries used on macOS"
+  },
+  "run1_first_launch": {
+    "context": "Clean install, no ~/.local/share/synapt before launch. The folder was added while include_hidden was still false, so add_indexed_dir ran a first scan without hidden files. The user then enabled hidden files and pressed Rescan in Settings (trigger_reindex), which produced the hidden-on scan that this run reports as the main result. Both are included below.",
+    "startup_before_folder_added": {
+      "bytes_written": "15.6 MB write_bytes, 2.6 MB wchar",
+      "notes": "DB creation, migrations, app scan (47 applications), webview startup. No scan because indexed_dirs was empty."
+    },
+    "scan_a_add_folder_hidden_off": {
+      "start": "2026-11-30T14:54:48.418Z",
+      "scan_complete": "2026-11-30T14:54:51.839Z",
+      "duration": "3.4 s",
+      "entries": "21,420 files reported by scan",
+      "bytes_written": "about 51.0 MB write_bytes, 44.5 MB wchar"
+    },
+    "scan_b_rescan_hidden_on": {
+      "start": "2026-11-30T14:55:15.384Z",
+      "scan_complete": "2026-11-30T14:55:53.646Z",
+      "index_rebuilt": "2026-11-30T14:56:09.270Z",
+      "duration": "38.3 s scan, 53.9 s including prune, tantivy rebuild and search engine rebuild",
+      "entries": "204,540 files reported by scan; 229,496 rows in files table after rebuild",
+      "bytes_written": "459.2 MB write_bytes, 394.2 MB wchar",
+      "peak_write_rate": "16.4 MB/s write_bytes (5 s window ending 20:25:52 local)"
+    },
+    "bytes_written": "525.8 MB write_bytes total for the process lifetime, 441.3 MB wchar",
+    "duration": "about 2 min 41 s from process start to quiet (both scans included)",
+    "entries": 229496,
+    "db_size": "140,701,696 bytes (134.2 MiB)",
+    "tantivy_index_size": "12,516 KB on disk (du -sk), 43 files",
+    "write_amplification": "Scan B wrote 459.2 MB to produce a 134.2 MiB database and a 12.2 MiB index, about 3.0x.",
+    "log_lines_seen": [
+      "indexed_dirs: 0 directories configured",
+      "app_indexer: indexed 47 applications",
+      "indexer: starting full scan over 1 directories (twice)",
+      "indexer: scan complete, 21420 files indexed",
+      "indexer: scan complete, 204540 files indexed",
+      "WARN sqlx::query slow statement: SELECT ... FROM files ORDER BY name ASC returned 229,496 rows in 3.73 s and again in 3.69 s",
+      "tantivy: index rebuilt after reindex"
+    ],
+    "index_size_before_after": "no index before launch; 12,516 KB after",
+    "quiet_after_scan": "write_bytes flat at 525.8 MB from 20:26:13 until quit at 20:26:38 local",
+    "shutdown": "Clean on SIGINT; no synapt.db-journal left behind."
+  },
+  "run2_relaunch": {
+    "bytes_written": "11.2 MB write_bytes and 2.2 MB wchar in the first 60 s; all of it landed in the first 5 s sample, flat afterwards",
+    "duration": "index_ready 0.62 s after the indexed_dirs log line (14:57:07.794Z to 14:57:08.411Z); 4.65 s after the first log line of the process (14:57:03.757Z), most of which is GTK and webview startup before the index task runs",
+    "entries": 229496,
+    "log_lines_seen": {
+      "existing index found ... skipping startup scan": true,
+      "existing index matches the database ... skipping rebuild": true,
+      "exact_lines": [
+        "indexer: existing index found with 229496 entries; skipping startup scan",
+        "tantivy: existing index matches the database (229496 documents); skipping rebuild"
+      ]
+    },
+    "index_size_before_after": "12,516 KB before and after; every file in tantivy_index has the same size and mtime, meta.json md5 unchanged",
+    "db_changes": "synapt.db size unchanged, but mtime moved to 20:27:08 local: the app scan rewrites the applications table on every launch",
+    "comparison_to_macos": "macOS reference about 0.3 s and 0.01 GB. Linux: 0.62 s from index task start to index_ready and 0.011 GB written, so in line with macOS. The time measurement start points may differ from the macOS method."
+  },
+  "run3_idle": {
+    "bytes_written": "0 B write_bytes, 2,194 B wchar over 60 s",
+    "duration": "60 s (20:28:20 to 20:29:20 local)",
+    "entries": 229496,
+    "log_lines_seen": [],
+    "index_size_before_after": "12,516 KB before and after, meta.json unchanged",
+    "db_changes": "none (size and mtime unchanged)",
+    "comparison_to_macos": "Matches macOS: 0 MB written and no index size change.",
+    "wchar_note": "The 2,194 B of wchar did not reach disk (write_bytes 0). The exact writer was not traced; the only 5 s periodic task in the code is the LAN discovery broadcast (network/discovery.rs BROADCAST_INTERVAL), which writes to a socket, not the DB."
+  },
+  "linux_specific_findings": [
+    {
+      "id": "file_watcher",
+      "finding": "No file watcher. The crate does not depend on notify or inotify. The app process holds one inotify fd with 2 watches, on /etc and /usr/share/zoneinfo/Asia/Kolkata, which is the GLib timezone monitor and not Synapt indexing.",
+      "evidence": "/proc/PID/fdinfo inotify entries resolved by inode; Cargo.toml"
+    },
+    {
+      "id": "periodic_timers",
+      "finding": "No periodic timer writes to disk. Periodic work found: discovery broadcast every 5 s (socket only), one-shot update check 15 s after launch. Idle write_bytes was 0.",
+      "evidence": "src/main.rs:248, src/network/discovery.rs:22, run3_idle"
+    },
+    {
+      "id": "tantivy_merges",
+      "finding": "No tantivy merges or commits after the rebuild. The index directory was unchanged through Run 2 and Run 3.",
+      "evidence": "ls -l of tantivy_index before Run 2 and after Run 3 identical"
+    },
+    {
+      "id": "app_scan_every_launch",
+      "finding": "The app scan runs on every launch and does DELETE FROM applications followed by one autocommit INSERT OR REPLACE per app (47 here). With journal_mode=delete and synchronous=FULL that is 48 separate journaled, fsynced transactions per launch. This explains why synapt.db mtime changes on every launch and contributes to the 11.2 MB written in the first seconds of Run 2 (not separately measured). The same code runs on macOS.",
+      "evidence": "src/search/app_indexer.rs:47 run_app_scan, src/storage/db.rs:531 and :572"
+    },
+    {
+      "id": "add_folder_does_not_record_full_scan",
+      "finding": "add_indexed_dir runs a full scan and rebuilds the index but never writes settings.last_full_index. Only the startup scan (main.rs:343) and trigger_reindex (commands.rs:629) write it. On a fresh install where the user adds a folder and quits without pressing Rescan, the next launch sees no last_full_index and runs a full scan plus rebuild again. Not Linux-specific. Not reproduced in Run 2 because the Rescan button set the key during Run 1; confirmed by code reading.",
+      "evidence": "src/commands.rs:647-681 add_indexed_dir; src/search/indexer.rs:329"
+    },
+    {
+      "id": "btrfs_rollback_journal",
+      "finding": "On btrfs the default rollback journal with synchronous=FULL produced about 3.0x write amplification during the hidden-on scan (459 MB written for a 134 MiB DB plus 12 MiB index). No macOS amplification figure was available here for direct comparison.",
+      "evidence": "run1_first_launch.scan_b_rescan_hidden_on, PRAGMA journal_mode/synchronous"
+    },
+    {
+      "id": "hidden_files_index_own_data",
+      "finding": "With include_hidden=true and the home folder indexed, Synapt indexes its own data directory (12 rows under ~/.local/share/synapt) and large tool caches: 95,844 rows under ~/.cargo and ~/.rustup, 8,510 under ~/.cache, 17,464 under target/ dirs, 9,107 under node_modules/, 315 under .git/. About 57 percent of rows come from these paths.",
+      "evidence": "sqlite3 -readonly COUNT queries on files"
+    },
+    {
+      "id": "slow_full_table_query",
+      "finding": "After the rescan, SELECT ... FROM files ORDER BY name ASC (229,496 rows) took 3.7 s and ran twice in a row in the debug build.",
+      "evidence": "WARN sqlx::query lines in /tmp/synapt-run1.log at 14:55:58Z and 14:56:08Z"
+    },
+    {
+      "id": "display_server_mislabel",
+      "finding": "GNOME on Wayland is logged as WaylandWlroots, because is_wlroots_available only checks whether wl-paste --list-types succeeds, which it does on GNOME. The value is only logged, so no behaviour depends on it today. It also spawns a wl-paste process at startup.",
+      "evidence": "src/platform/mod.rs:69-91; log line 'display server: WaylandWlroots'"
+    },
+    {
+      "id": "tray_on_gnome",
+      "finding": "No tray icon on stock GNOME without the AppIndicator shell extension (not enabled on this machine). The log also shows a libayatana-appindicator deprecation warning and one Gtk-CRITICAL gtk_widget_get_scale_factor assertion at startup. Neither blocked the audit.",
+      "evidence": "/tmp/synapt-run1.log"
+    },
+    {
+      "id": "memory_note",
+      "finding": "Out of scope for disk I/O but logged: in-memory trie for 229,496 entries reports 102,683 keys, 1,286,919 nodes, 320 MB.",
+      "evidence": "memory [index ready] line in /tmp/synapt-run2.log"
+    }
+  ],
+  "app_scan": {
+    "dirs_scanned": [
+      "/usr/share/applications",
+      "~/.local/share/applications (dirs::data_local_dir()/applications)"
+    ],
+    "rows_in_db": 47,
+    "desktop_files_on_disk": "108 in /usr/share/applications, 5 in ~/.local/share/applications at time of check",
+    "reconciliation": "113 files: 47 stored, 66 correctly skipped as NoDisplay=true or Hidden=true, 0 eligible files missing from the DB.",
+    "dirs_present_but_not_scanned": [],
+    "dirs_checked_and_absent": [
+      "/var/lib/flatpak/exports/share/applications",
+      "~/.local/share/flatpak/exports/share/applications",
+      "/var/lib/snapd/desktop/applications",
+      "/usr/local/share/applications"
+    ],
+    "gap_in_code": "The scan ignores XDG_DATA_DIRS. On this session XDG_DATA_DIRS already lists ~/.local/share/flatpak/exports/share, /var/lib/flatpak/exports/share, /usr/local/share and /usr/share, so on a machine with Flatpak or locally installed apps those .desktop files would be missed. Snap's /var/lib/snapd/desktop is also not covered. No gap on this specific machine because none of those directories exist.",
+    "subdirectories": "read_dir is not recursive, so .desktop files in vendor subdirectories (for example /usr/share/applications/kde4/) would be skipped. None exist on this machine."
+  },
+  "optional_v060_baseline": "Skipped (default). Not built or measured.",
+  "verdict": {
+    "value": "partial",
+    "summary": "The v0.6.1 fix holds on Linux for the path it targets: relaunch skipped both the scan and the tantivy rebuild, wrote 11.2 MB in the first 60 s with index_ready 0.62 s after the index task started, and idle writes were 0 B with no index changes, in line with macOS. Partial because add_indexed_dir does not record last_full_index, so the common first-run flow (add a folder, quit) still causes a full rescan and rebuild on the next launch. That gap is in shared code and likely affects macOS too."
+  },
+  "recommended_fixes": [
+    {
+      "priority": 1,
+      "title": "Record last_full_index after add_indexed_dir completes",
+      "detail": "In commands.rs add_indexed_dir, set last_full_index after the rebuild succeeds, as trigger_reindex does. Add a test that the startup decision returns false after the add-folder path. Ideally move the set into one shared helper used by all three scan entry points."
+    },
+    {
+      "priority": 2,
+      "title": "Make the app scan a single transaction and skip unchanged results",
+      "detail": "Wrap clear_apps plus all upsert_app calls in one transaction, or compare the discovered set with the stored rows and write only on change. This removes about 48 fsynced transactions per launch and stops the DB being modified on every relaunch."
+    },
+    {
+      "priority": 3,
+      "title": "Consider WAL with synchronous=NORMAL",
+      "detail": "Set journal_mode=WAL and synchronous=NORMAL in SqliteConnectOptions to reduce fsyncs and journal churn, which matters most on CoW filesystems like btrfs. WAL is a persistent database setting, so it needs a migration plan and testing for crash safety and backups."
+    },
+    {
+      "priority": 4,
+      "title": "Read XDG_DATA_DIRS for the Linux app scan",
+      "detail": "Scan $XDG_DATA_HOME/applications plus each $XDG_DATA_DIRS entry joined with applications (default /usr/local/share:/usr/share), recursing into subdirectories, and add /var/lib/snapd/desktop/applications. Deduplicate by desktop file ID so user entries override system ones. Feeds the planned 0.6.3 work."
+    },
+    {
+      "priority": 5,
+      "title": "Exclude the app's own data directory and common cache directories when indexing hidden files",
+      "detail": "Always skip dirs::data_dir()/synapt and dirs::cache_dir()/synapt. Consider a default ignore list (target, node_modules, .cache, .cargo/registry, .rustup) since these made up about 57 percent of rows here."
+    },
+    {
+      "priority": 6,
+      "title": "Avoid repeated full-table ORDER BY name loads after a rescan",
+      "detail": "The 229k-row sorted load ran twice back to back taking 3.7 s each in debug. Share one load between the trie rebuild and other consumers, or drop the ORDER BY if the consumer sorts itself."
+    },
+    {
+      "priority": 7,
+      "title": "Fix GNOME detection in platform::detect",
+      "detail": "Use XDG_CURRENT_DESKTOP to identify GNOME before probing wl-paste, so the log is correct before any behaviour starts depending on DisplayServer."
+    }
+  ],
+  "artifacts": {
+    "logs": ["/tmp/synapt-run1.log", "/tmp/synapt-run2.log", "/tmp/synapt-npm-build.log", "/tmp/synapt-cargo-build.log", "/tmp/synapt-cargo-test.log", "/tmp/synapt-clippy.log"],
+    "samples": ["/tmp/synapt-run1.io", "/tmp/synapt-run2.io"],
+    "helpers": ["/tmp/io_sample.sh", "/tmp/attach_sampler.sh", "/tmp/io_summary.py"]
+  }
+}

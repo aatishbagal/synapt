@@ -1,6 +1,8 @@
 use crate::storage::{Db, FileRow};
+use crate::search::engine::SearchEngine;
+use crate::search::index::FileIndex;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,9 @@ const WRITE_BATCH_SIZE: usize = 2000;
 
 /// Tauri event name carrying [`IndexProgress`] updates to the frontend.
 pub const INDEX_PROGRESS_EVENT: &str = "index-progress";
+
+/// Settings key holding the Unix time of the last completed full scan.
+pub const LAST_FULL_INDEX_KEY: &str = "last_full_index";
 
 /// Errors raised while scanning the file system or writing the index.
 #[derive(Debug, Error)]
@@ -133,9 +138,10 @@ pub async fn run_full_scan(
 #[cfg(test)]
 pub async fn run_full_scan_no_progress(db: &Db, include_hidden: bool) -> Result<u64, IndexError> {
     let dirs = db.get_indexed_dirs().await?;
+    let skip = own_data_dirs();
     let mut total = 0u64;
     for dir in dirs {
-        let count = scan_dir(db, Path::new(&dir.path), include_hidden, None).await?;
+        let count = scan_dir(db, Path::new(&dir.path), include_hidden, &skip, None).await?;
         db.update_indexed_dir_count(&dir.path, count as i64).await?;
         total += count;
     }
@@ -155,32 +161,57 @@ async fn scan_all(db: &Db, include_hidden: bool, app: &AppHandle) -> Result<u64,
         current_dir: Mutex::new(String::new()),
     };
     state.emit(IndexPhase::Starting);
+    let skip = own_data_dirs();
     let mut total = 0u64;
     for dir in dirs {
         if let Ok(mut cur) = state.current_dir.lock() {
             *cur = dir.path.clone();
         }
         state.emit(IndexPhase::Scanning);
-        let count = scan_dir(db, Path::new(&dir.path), include_hidden, Some(&state)).await?;
+        let count = scan_dir(db, Path::new(&dir.path), include_hidden, &skip, Some(&state)).await?;
         db.update_indexed_dir_count(&dir.path, count as i64).await?;
         total += count;
         state.dirs_done.fetch_add(1, Ordering::Relaxed);
+    }
+    // Rows indexed before Synapt skipped its own folders are removed here,
+    // because they still exist on disk and prune_deleted would keep them.
+    for own in &skip {
+        db.delete_files_under(&own.to_string_lossy(), &[]).await?;
     }
     state.emit(IndexPhase::BuildingIndex);
     tracing::info!("indexer: scan complete, {} files indexed", total);
     Ok(total)
 }
 
+/// Synapt's own data and cache folders. They hold the database, the search
+/// index and cached icons, so they are never indexed even when a parent
+/// folder such as the home folder is.
+fn own_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for base in [dirs::data_dir(), dirs::data_local_dir(), dirs::cache_dir()].into_iter().flatten() {
+        let dir = base.join("synapt");
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// Recursively scan a single directory, upserting each qualifying file in
-/// batched transactions. Returns the number of files (not directories) found.
+/// batched transactions. Folders listed in `skip` are left out entirely.
+/// Returns the number of files (not directories) found.
 async fn scan_dir(
     db: &Db,
     dir: &Path,
     include_hidden: bool,
+    skip: &[PathBuf],
     progress: Option<&ScanState<'_>>,
 ) -> Result<u64, IndexError> {
+    if skip.iter().any(|s| s == dir) {
+        return Ok(0);
+    }
     let mut pending = Vec::with_capacity(WRITE_BATCH_SIZE);
-    let count = walk_dir(db, dir, include_hidden, progress, &mut pending).await?;
+    let count = walk_dir(db, dir, include_hidden, skip, progress, &mut pending).await?;
     db.upsert_files(&pending).await?;
     Ok(count)
 }
@@ -201,6 +232,7 @@ fn walk_dir<'a>(
     db: &'a Db,
     dir: &'a Path,
     include_hidden: bool,
+    skip: &'a [PathBuf],
     progress: Option<&'a ScanState<'a>>,
     pending: &'a mut Vec<FileRow>,
 ) -> Pin<Box<dyn Future<Output = Result<u64, IndexError>> + Send + 'a>> {
@@ -238,6 +270,9 @@ fn walk_dir<'a>(
             }
             let path = entry.path();
             if file_type.is_dir() {
+                if skip.iter().any(|s| s == &path) {
+                    continue;
+                }
                 // Index the directory itself (type = 'dir') so folder search can
                 // find it, then recurse for the files inside. Directories are not
                 // counted toward the file-count stat.
@@ -256,7 +291,7 @@ fn walk_dir<'a>(
                     is_hidden: if is_hidden { 1 } else { 0 },
                 };
                 queue_row(db, pending, dir_row).await?;
-                count += walk_dir(db, &path, include_hidden, progress, pending).await.unwrap_or(0);
+                count += walk_dir(db, &path, include_hidden, skip, progress, pending).await.unwrap_or(0);
             } else if file_type.is_file() {
                 let meta = match entry.metadata().await {
                     Ok(m) => m,
@@ -309,6 +344,62 @@ pub async fn prune_deleted(db: &Db) -> Result<u64, IndexError> {
     Ok(missing.len() as u64)
 }
 
+/// Record that a full scan of every indexed folder finished, so the next launch
+/// reuses the index instead of scanning again. Every scan entry point (startup,
+/// Rescan and adding a folder) must call this once its index is rebuilt.
+pub async fn record_full_scan(db: &Db) -> Result<(), IndexError> {
+    db.set_setting(LAST_FULL_INDEX_KEY, &chrono::Utc::now().timestamp().to_string())
+        .await?;
+    Ok(())
+}
+
+/// Finish a full scan started from Settings (Rescan or adding a folder): prune
+/// rows for deleted files, rebuild the full-text index and the in-memory search
+/// structures, then record the completed scan.
+pub async fn complete_full_scan(
+    db: &Db,
+    file_index: &FileIndex,
+    engine: &SearchEngine,
+) -> Result<(), String> {
+    prune_deleted(db).await.map_err(|e| e.to_string())?;
+    file_index.rebuild_from_db(db).await.map_err(|e| e.to_string())?;
+    engine.rebuild().await.map_err(|e| e.to_string())?;
+    if let Err(e) = record_full_scan(db).await {
+        // The index is correct; the only cost is one extra scan next launch.
+        tracing::warn!("indexer: could not record the completed scan: {}", e);
+    }
+    Ok(())
+}
+
+/// Decide which rows to keep when `removed` leaves the indexed folder set.
+/// Returns `None` when nothing should be deleted, because a remaining folder
+/// contains `removed`. Otherwise returns the remaining folders inside
+/// `removed`, whose rows must survive.
+fn rows_to_keep(removed: &str, remaining: &[String]) -> Option<Vec<String>> {
+    let removed_path = Path::new(removed);
+    if remaining.iter().any(|r| removed_path.starts_with(Path::new(r))) {
+        return None;
+    }
+    Some(
+        remaining
+            .iter()
+            .filter(|r| Path::new(r.as_str()).starts_with(removed_path))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Delete the rows of a folder that was just removed from the indexed set, so
+/// its files stop appearing in results. Call after the folder is removed from
+/// `indexed_dirs`. Returns the number of rows deleted.
+pub async fn prune_removed_dir(db: &Db, removed: &str) -> Result<u64, IndexError> {
+    let remaining: Vec<String> = db.get_indexed_dirs().await?.into_iter().map(|d| d.path).collect();
+    match rows_to_keep(removed, &remaining) {
+        Some(keep) => Ok(db.delete_files_under(removed, &keep).await?),
+        None => Ok(0),
+    }
+}
+
 /// Decide whether startup needs a full filesystem scan.
 ///
 /// The scan is skipped when the full-text index exists on disk, the files table
@@ -326,7 +417,7 @@ pub async fn should_run_startup_scan(db: &Db, index_on_disk: bool) -> bool {
         tracing::info!("indexer: index found but the database has no files; running full scan");
         return true;
     }
-    let scan_completed = matches!(db.get_setting("last_full_index").await, Ok(Some(_)));
+    let scan_completed = matches!(db.get_setting(LAST_FULL_INDEX_KEY).await, Ok(Some(_)));
     if !scan_completed {
         tracing::info!("indexer: no completed full scan recorded; running full scan");
         return true;
@@ -380,7 +471,7 @@ mod tests {
         write_file(&dir, "b.txt", 10);
         write_file(&dir, "c.txt", 10);
 
-        let count = scan_dir(&db, &dir, false, None).await.unwrap();
+        let count = scan_dir(&db, &dir, false, &[], None).await.unwrap();
         assert_eq!(count, 3);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -395,7 +486,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         write_file(&sub, "a.txt", 10);
 
-        let count = scan_dir(&db, &dir, false, None).await.unwrap();
+        let count = scan_dir(&db, &dir, false, &[], None).await.unwrap();
         assert_eq!(count, 1, "only the file is counted, not the directory");
 
         let dirs = db.search_dirs_by_name("report", 10).await.unwrap();
@@ -415,7 +506,7 @@ mod tests {
         f.set_len(MAX_FILE_SIZE_BYTES + 1).unwrap();
         drop(f);
 
-        let count = scan_dir(&db, &dir, false, None).await.unwrap();
+        let count = scan_dir(&db, &dir, false, &[], None).await.unwrap();
         assert_eq!(count, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -427,7 +518,7 @@ mod tests {
         write_file(&dir, "visible.txt", 10);
         write_file(&dir, ".hidden", 10);
 
-        let count = scan_dir(&db, &dir, false, None).await.unwrap();
+        let count = scan_dir(&db, &dir, false, &[], None).await.unwrap();
         assert_eq!(count, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -439,7 +530,7 @@ mod tests {
         write_file(&dir, "visible.txt", 10);
         write_file(&dir, ".hidden", 10);
 
-        let count = scan_dir(&db, &dir, true, None).await.unwrap();
+        let count = scan_dir(&db, &dir, true, &[], None).await.unwrap();
         assert_eq!(count, 2);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -451,7 +542,7 @@ mod tests {
         for i in 0..(WRITE_BATCH_SIZE + 5) {
             write_file(&dir, &format!("f{i}.txt"), 1);
         }
-        let count = scan_dir(&db, &dir, false, None).await.unwrap();
+        let count = scan_dir(&db, &dir, false, &[], None).await.unwrap();
         assert_eq!(count as usize, WRITE_BATCH_SIZE + 5);
         assert_eq!(db.count_files().await.unwrap() as usize, WRITE_BATCH_SIZE + 5);
         std::fs::remove_dir_all(&dir).ok();
@@ -462,8 +553,8 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let dir = temp_dir();
         write_file(&dir, "a.txt", 10);
-        scan_dir(&db, &dir, false, None).await.unwrap();
-        scan_dir(&db, &dir, false, None).await.unwrap();
+        scan_dir(&db, &dir, false, &[], None).await.unwrap();
+        scan_dir(&db, &dir, false, &[], None).await.unwrap();
         assert_eq!(db.count_files().await.unwrap(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -474,7 +565,7 @@ mod tests {
         let dir = temp_dir();
         write_file(&dir, "keep.txt", 10);
         write_file(&dir, "gone.txt", 10);
-        scan_dir(&db, &dir, false, None).await.unwrap();
+        scan_dir(&db, &dir, false, &[], None).await.unwrap();
         std::fs::remove_file(dir.join("gone.txt")).unwrap();
 
         assert_eq!(prune_deleted(&db).await.unwrap(), 1);
@@ -489,7 +580,7 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let dir = temp_dir();
         write_file(&dir, "a.txt", 10);
-        scan_dir(&db, &dir, false, None).await.unwrap();
+        scan_dir(&db, &dir, false, &[], None).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
         if scan_completed {
             db.set_setting("last_full_index", "1").await.unwrap();
@@ -520,5 +611,95 @@ mod tests {
     async fn startup_scan_runs_after_interrupted_first_scan() {
         let db = db_with_file(false).await;
         assert!(should_run_startup_scan(&db, true).await);
+    }
+
+    #[tokio::test]
+    async fn adding_a_folder_records_the_scan_so_next_launch_skips_it() {
+        // Mirrors add_indexed_dir: add the folder, scan, then finish the scan.
+        let db = std::sync::Arc::new(Db::open_in_memory().await.unwrap());
+        let dir = temp_dir();
+        write_file(&dir, "a.txt", 10);
+        db.add_indexed_dir(&dir.to_string_lossy()).await.unwrap();
+        run_full_scan_no_progress(&db, false).await.unwrap();
+
+        let idx_dir = temp_dir();
+        let index = std::sync::Arc::new(FileIndex::open(idx_dir.clone()).unwrap());
+        let engine = SearchEngine::init(std::sync::Arc::clone(&db), std::sync::Arc::clone(&index))
+            .await
+            .unwrap();
+        complete_full_scan(&db, &index, &engine).await.unwrap();
+
+        assert_eq!(index.num_docs(), 1);
+        assert!(!should_run_startup_scan(&db, true).await, "next launch must reuse the index");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&idx_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn record_full_scan_sets_the_key_startup_reads() {
+        let db = db_with_file(false).await;
+        record_full_scan(&db).await.unwrap();
+        assert!(!should_run_startup_scan(&db, true).await);
+    }
+
+    #[test]
+    fn rows_to_keep_deletes_nothing_when_a_parent_is_still_indexed() {
+        let remaining = vec!["/home/me".to_string()];
+        assert_eq!(rows_to_keep("/home/me/docs", &remaining), None);
+    }
+
+    #[test]
+    fn rows_to_keep_protects_nested_indexed_folders() {
+        let remaining = vec!["/home/me/docs/keep".to_string(), "/elsewhere".to_string(), "/home/me/docsx".to_string()];
+        assert_eq!(
+            rows_to_keep("/home/me/docs", &remaining),
+            Some(vec!["/home/me/docs/keep".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_removed_dir_drops_only_that_folders_rows() {
+        let db = Db::open_in_memory().await.unwrap();
+        let gone = temp_dir();
+        let kept = temp_dir();
+        write_file(&gone, "old.txt", 10);
+        write_file(&kept, "new.txt", 10);
+        for d in [&gone, &kept] {
+            db.add_indexed_dir(&d.to_string_lossy()).await.unwrap();
+        }
+        run_full_scan_no_progress(&db, false).await.unwrap();
+
+        db.remove_indexed_dir(&gone.to_string_lossy()).await.unwrap();
+        assert_eq!(prune_removed_dir(&db, &gone.to_string_lossy()).await.unwrap(), 1);
+        let paths = db.get_all_file_paths().await.unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("new.txt"));
+        std::fs::remove_dir_all(&gone).ok();
+        std::fs::remove_dir_all(&kept).ok();
+    }
+
+    #[tokio::test]
+    async fn scan_dir_leaves_out_skipped_folders() {
+        let db = Db::open_in_memory().await.unwrap();
+        let dir = temp_dir();
+        let own = dir.join("synapt");
+        std::fs::create_dir_all(&own).unwrap();
+        write_file(&own, "synapt.db", 10);
+        write_file(&dir, "mine.txt", 10);
+
+        let count = scan_dir(&db, &dir, false, std::slice::from_ref(&own), None).await.unwrap();
+        assert_eq!(count, 1);
+        let paths = db.get_all_file_paths().await.unwrap();
+        assert_eq!(paths.len(), 1, "neither the skipped folder nor its files are stored");
+        assert!(paths[0].ends_with("mine.txt"));
+        assert_eq!(scan_dir(&db, &own, false, std::slice::from_ref(&own), None).await.unwrap(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn own_data_dirs_all_end_in_synapt() {
+        let dirs = own_data_dirs();
+        assert!(!dirs.is_empty());
+        assert!(dirs.iter().all(|d| d.ends_with("synapt")));
     }
 }

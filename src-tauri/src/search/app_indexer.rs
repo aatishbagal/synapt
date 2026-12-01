@@ -39,6 +39,8 @@ pub enum AppIndexError {
     Io(#[from] std::io::Error),
     #[error("db error: {0}")]
     Db(#[from] DbError),
+    /// Only constructed by the Linux and macOS discovery code.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     #[error("parse error: {0}")]
     Parse(String),
 }
@@ -519,7 +521,7 @@ mod windows {
         bmi.bmiHeader.biHeight = -height; // top-down rows
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut buf = vec![0u8; (width * height * 4) as usize];
         let hdc = GetDC(None);
@@ -540,7 +542,7 @@ mod windows {
         }
 
         // GetDIBits yields BGRA; PNG wants RGBA.
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
 

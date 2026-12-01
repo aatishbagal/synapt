@@ -11,6 +11,7 @@ mod platform;
 mod search;
 mod share;
 mod notify;
+mod updates;
 mod ipc;
 
 use std::collections::HashSet;
@@ -240,13 +241,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::ipc::server::start(ipc_state).await;
             });
 
-            // Automatic update check. Delayed so it does not compete with
-            // indexing and the network stack for the first seconds of startup.
+            // Automatic update check: once shortly after startup, so it does not
+            // compete with indexing and the network stack, then about once a
+            // day while Synapt keeps running in the tray. Each wake-up only
+            // checks when the setting is on and the last result is old enough.
             let db_for_updates = Arc::clone(&db);
             let handle_updates = app.handle().clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                commands::run_auto_update_check(&handle_updates, &db_for_updates).await;
+                tokio::time::sleep(updates::STARTUP_DELAY).await;
+                loop {
+                    commands::run_auto_update_check(&handle_updates, &db_for_updates).await;
+                    tokio::time::sleep(updates::RECHECK_POLL).await;
+                }
             });
 
             // Installed-application scan, independent of the file index.
@@ -342,9 +348,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ready.store(true, std::sync::atomic::Ordering::Relaxed);
                 commands::log_memory_snapshot("index ready", &se);
                 if needs_scan {
-                    let _ = db4
-                        .set_setting("last_full_index", &chrono::Utc::now().timestamp().to_string())
-                        .await;
+                    if let Err(e) = search::indexer::record_full_scan(&db4).await {
+                        tracing::warn!("indexer: could not record the completed scan: {}", e);
+                    }
                     search::indexer::finish_ok(&handle3, &indexing, total);
                 }
             });
@@ -412,6 +418,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::dismiss_crash_log,
             commands::open_crash_report_email,
             commands::get_core_update_status,
+            commands::get_update_status,
             commands::check_core_update,
             commands::check_for_update,
             commands::install_update,
