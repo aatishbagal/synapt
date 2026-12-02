@@ -2,6 +2,17 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.4] - 2026-12-01 (hotfix)
+### Added
+- A notice on the home screen when an update is ready, with Install and Dismiss
+- Synapt checks for updates about once a day while it runs, and Settings shows the last result instead of checking every time it opens
+### Fixed
+- Adding your first folder no longer causes a second full rescan on the next launch
+- Removing a folder from the index now removes its files from search results
+- Synapt no longer indexes its own data and cache folders
+- Update errors in Settings no longer say another device is offline
+- Updated the search index and serde_with dependencies for the lru and serde_with security advisories
+
 ## [0.6.3] - 2026-11-30
 ### Added
 - Select first result setting (Any result, Apps only, Off), on Apps only by default, so Enter runs the top result without pressing Down

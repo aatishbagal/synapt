@@ -611,23 +611,14 @@ pub async fn trigger_reindex(
     let total = crate::search::indexer::run_full_scan(&state.db, include_hidden, &app, &state.is_indexing)
         .await
         .map_err(|e| e.to_string())?;
-    let rebuilt = async {
-        crate::search::indexer::prune_deleted(&state.db).await.map_err(|e| e.to_string())?;
-        state.file_index.rebuild_from_db(&state.db).await.map_err(|e| e.to_string())?;
-        state.search_engine.rebuild().await.map_err(|e| e.to_string())?;
-        Ok::<(), String>(())
-    }
-    .await;
+    let rebuilt =
+        crate::search::indexer::complete_full_scan(&state.db, &state.file_index, &state.search_engine).await;
     if let Err(e) = rebuilt {
         crate::search::indexer::finish_err(&app, &state.is_indexing, e.clone());
         return Err(e);
     }
     tracing::info!("tantivy: index rebuilt after reindex");
     state.index_ready.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = state
-        .db
-        .set_setting("last_full_index", &chrono::Utc::now().timestamp().to_string())
-        .await;
     crate::search::indexer::finish_ok(&app, &state.is_indexing, total);
     Ok(total)
 }
@@ -663,12 +654,10 @@ pub async fn add_indexed_dir(
     let total = crate::search::indexer::run_full_scan(&state.db, include_hidden, &app, &state.is_indexing)
         .await
         .map_err(|e| e.to_string())?;
-    let rebuilt = async {
-        state.file_index.rebuild_from_db(&state.db).await.map_err(|e| e.to_string())?;
-        state.search_engine.rebuild().await.map_err(|e| e.to_string())?;
-        Ok::<(), String>(())
-    }
-    .await;
+    // The scan covered every indexed folder, so it counts as a full scan and
+    // the next launch can reuse the index.
+    let rebuilt =
+        crate::search::indexer::complete_full_scan(&state.db, &state.file_index, &state.search_engine).await;
     if let Err(e) = rebuilt {
         crate::search::indexer::finish_err(&app, &state.is_indexing, e.clone());
         return Err(e);
@@ -678,13 +667,21 @@ pub async fn add_indexed_dir(
     Ok(())
 }
 
-/// Remove a directory from the search index. Indexed files are pruned on next scan.
+/// Remove a directory from the search index and drop its files from results.
 #[tauri::command]
 pub async fn remove_indexed_dir(
     path: String,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
     state.db.remove_indexed_dir(&path).await.map_err(|e| e.to_string())?;
+    let removed = crate::search::indexer::prune_removed_dir(&state.db, &path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if removed > 0 {
+        state.file_index.rebuild_from_db(&state.db).await.map_err(|e| e.to_string())?;
+        state.search_engine.rebuild().await.map_err(|e| e.to_string())?;
+        tracing::info!(removed, "indexer: removed folder's files from the index");
+    }
     Ok(())
 }
 
@@ -1168,17 +1165,18 @@ pub async fn auto_update_enabled(db: &crate::storage::Db) -> bool {
     db.get_setting("auto_update_check").await.ok().flatten().as_deref() != Some("false")
 }
 
-/// Run the startup update check, when the setting allows it.
+/// Run the automatic update check (at startup, then about once a day) when
+/// the setting allows it and the cached result is old enough.
 ///
-/// Emits `update-available` so an open Settings window can show the result
-/// without the user asking, and notifies as well, since at launch they are
-/// unlikely to be looking at Settings at all.
+/// The check emits `update-available`, so an open Settings window and the home
+/// screen notice show the result without the user asking. A system notification is sent the first time each version is found, since the user is unlikely to be looking at Settings.
 pub async fn run_auto_update_check(app: &tauri::AppHandle, db: &crate::storage::Db) {
-    if !auto_update_enabled(db).await {
-        tracing::debug!("automatic update check is disabled");
+    let enabled = auto_update_enabled(db).await;
+    if !crate::updates::auto_check_due(enabled, crate::updates::last_success(), crate::updates::now()) {
+        tracing::debug!(enabled, "automatic update check not due");
         return;
     }
-    let (app_update, core_update) = tokio::join!(check_for_update(app.clone()), check_core_update());
+    let ((app_update, newly_found), core_update) = tokio::join!(check_and_record(app), check_core_update());
     if let Some(error) = &core_update.check_error {
         tracing::warn!("core update check failed: {error}");
     }
@@ -1188,11 +1186,8 @@ pub async fn run_auto_update_check(app: &tauri::AppHandle, db: &crate::storage::
     match app_update {
         Ok(Some(info)) => {
             tracing::info!("update available: v{}", info.version);
-            if crate::notify::enabled(db).await {
+            if newly_found && crate::notify::enabled(db).await {
                 crate::notify::update_available(app, &info.version);
-            }
-            if let Err(e) = app.emit("update-available", &info) {
-                tracing::warn!("could not emit update-available: {e}");
             }
         }
         Ok(None) => tracing::info!("update check: already up to date"),
@@ -1200,22 +1195,15 @@ pub async fn run_auto_update_check(app: &tauri::AppHandle, db: &crate::storage::
     }
 }
 
-/// An available update, as shown in the About section.
-#[derive(Clone, serde::Serialize)]
-pub struct UpdateInfo {
-    /// Version offered by the update endpoint.
-    pub version: String,
-    /// Version currently running.
-    pub current: String,
-    /// Release notes from the endpoint, empty when it supplies none.
-    pub notes:   String,
-}
+use crate::updates::UpdateInfo;
 
-/// Check the update endpoint, returning None when already up to date.
-#[tauri::command]
-pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+/// Ask the update endpoint for a newer version, returning None when already
+/// up to date. Does not touch the cache; see [`check_and_record`].
+async fn fetch_update(app: &tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     use tauri_plugin_updater::UpdaterExt;
 
+    // One line per network check, so cached reads can be told apart in logs.
+    tracing::info!("update check: contacting the update endpoint");
     let update = app
         .updater()
         .map_err(|e| e.to_string())?
@@ -1226,8 +1214,37 @@ pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo
     Ok(update.map(|u| UpdateInfo {
         version: u.version.clone(),
         current: u.current_version.clone(),
-        notes:   u.body.clone().unwrap_or_default(),
+        notes: u.body.clone().unwrap_or_default(),
     }))
+}
+
+/// Check for an update, store the result in the shared cache, and emit
+/// `update-available` when one is found. Every check goes through here so the
+/// startup, daily and manual checks all leave the same cached result. The flag
+/// is true the first time a version is found.
+async fn check_and_record(app: &tauri::AppHandle) -> (Result<Option<UpdateInfo>, String>, bool) {
+    let result = fetch_update(app).await;
+    let newly_found = crate::updates::record(&result);
+    if let Ok(Some(info)) = &result {
+        if let Err(e) = app.emit("update-available", info) {
+            tracing::warn!("could not emit update-available: {e}");
+        }
+    }
+    (result, newly_found)
+}
+
+/// Check the update endpoint now, returning None when already up to date. The
+/// Settings "Check for updates" button calls this, so it always goes to the
+/// network; the result also refreshes the cache.
+#[tauri::command]
+pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    check_and_record(&app).await.0
+}
+
+/// The cached update check result. Makes no network call.
+#[tauri::command]
+pub fn get_update_status() -> crate::updates::UpdateStatus {
+    crate::updates::current_status()
 }
 
 /// Relaunch the app so a setting that is only read at startup (experimental_ui)

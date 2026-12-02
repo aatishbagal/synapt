@@ -17,6 +17,7 @@ import { EXPERIMENTAL_UI_AVAILABLE } from '../experimental';
 import { WhatsNewModal, WhatsNewEntry } from '../components/WhatsNewModal';
 import { AnimatePresence } from 'motion/react';
 import { describeError } from '../utils/errors';
+import { UpdateInfo, UpdateStatus, updateCheckError, updateInstallError } from '../utils/updates';
 import {
   AUTO_SELECT_KEY,
   AutoSelectMode,
@@ -110,13 +111,6 @@ interface AppIndexSummary {
   store_apps_excluded: boolean;
 }
 
-/// An update offered by the endpoint, as returned by the check_for_update command.
-interface UpdateInfo {
-  version: string;
-  current: string;
-  notes: string;
-}
-
 /// Where the About section's update check has got to.
 type UpdateState =
   | { kind: 'idle' }
@@ -140,7 +134,21 @@ function updateStatusLabel(state: UpdateState): string {
     case 'installing':
       return 'Downloading, Synapt will restart when it finishes';
     case 'error':
-      return `Could not check: ${state.message}`;
+      return state.message;
+  }
+}
+
+/// The About section's starting state, from the cached check.
+function stateFromStatus(status: UpdateStatus): UpdateState {
+  // A failed check keeps an update found earlier, so offer it.
+  if (status.found) return { kind: 'available', info: status.found };
+  switch (status.outcome?.kind) {
+    case 'up_to_date':
+      return { kind: 'none' };
+    case 'failed':
+      return { kind: 'error', message: updateCheckError() };
+    default:
+      return { kind: 'idle' };
   }
 }
 
@@ -243,7 +251,7 @@ export const Settings: React.FC = () => {
       const info = await invoke<UpdateInfo | null>('check_for_update');
       setUpdateState(info ? { kind: 'available', info } : { kind: 'none' });
     } catch (e) {
-      setUpdateState({ kind: 'error', message: describeError(e, 'Check your internet connection and try again.') });
+      setUpdateState({ kind: 'error', message: updateCheckError(e) });
     } finally {
       await coreCheck;
     }
@@ -289,7 +297,7 @@ export const Settings: React.FC = () => {
       // Succeeds by restarting into the new version, so nothing follows it.
       await invoke('install_update');
     } catch (e) {
-      setUpdateState({ kind: 'error', message: describeError(e, 'The update could not be installed. Try again later.') });
+      setUpdateState({ kind: 'error', message: updateInstallError(e) });
     }
   }, []);
 
@@ -344,9 +352,11 @@ export const Settings: React.FC = () => {
       setCrashLogPath(await invoke<string | null>('get_crash_log_path').catch(() => null));
       setAppVersion(await invoke<string>('get_app_version').catch(() => ''));
 
-      // Check on open when the preference allows it, so the section shows real
-      // status rather than an inert button waiting to be clicked.
-      if (settings.auto_update_check !== 'false') {
+      // Show the cached result without a network call. Check only when there
+      // is no recent result and automatic checks are on; the button always checks.
+      const cached = await invoke<UpdateStatus>('get_update_status').catch(() => null);
+      if (cached) setUpdateState(stateFromStatus(cached));
+      if (settings.auto_update_check !== 'false' && (!cached || cached.stale)) {
         void checkForUpdate();
       }
       setIpcStatus(await invoke<IpcStatus>('get_ipc_status').catch(() => ({ api_active: false, synaptclip_present: false, peer_count: 0 })));

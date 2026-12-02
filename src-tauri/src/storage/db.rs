@@ -401,6 +401,26 @@ impl Db {
         Ok(())
     }
 
+    /// Delete every indexed row at or below the folder `root`, except rows at or
+    /// below any folder in `keep`. Paths are compared case-sensitively by prefix,
+    /// so `/a/b` never matches `/a/bc`. Returns the number of rows removed.
+    pub async fn delete_files_under(&self, root: &str, keep: &[String]) -> Result<u64, DbError> {
+        let mut sql = String::from(
+            "DELETE FROM files WHERE (path = ? OR substr(path, 1, length(?)) = ?)",
+        );
+        for _ in keep {
+            sql.push_str(" AND NOT (path = ? OR substr(path, 1, length(?)) = ?)");
+        }
+        let root_prefix = folder_prefix(root);
+        let mut query = sqlx::query(&sql).bind(root).bind(&root_prefix).bind(&root_prefix);
+        let keep_prefixes: Vec<String> = keep.iter().map(|k| folder_prefix(k)).collect();
+        for (k, prefix) in keep.iter().zip(&keep_prefixes) {
+            query = query.bind(k).bind(prefix).bind(prefix);
+        }
+        let result = query.execute(&self.pool).await?;
+        Ok(result.rows_affected())
+    }
+
     /// Return every indexed file path.
     pub async fn get_all_file_paths(&self) -> Result<Vec<String>, DbError> {
         let paths = sqlx::query_scalar::<_, String>("SELECT path FROM files")
@@ -671,6 +691,16 @@ impl Db {
     }
 }
 
+/// The prefix every path inside `folder` starts with: the folder plus one
+/// separator, unless it already ends in one (such as `/` or `C:\`).
+fn folder_prefix(folder: &str) -> String {
+    if folder.ends_with('/') || folder.ends_with('\\') {
+        folder.to_string()
+    } else {
+        format!("{folder}{}", std::path::MAIN_SEPARATOR)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,5 +774,52 @@ mod tests {
         db.upsert_files(&rows).await.unwrap();
         db.delete_files_by_path(&["/tmp/a".to_string(), "/tmp/c".to_string()]).await.unwrap();
         assert_eq!(db.get_all_file_paths().await.unwrap(), vec!["/tmp/b".to_string()]);
+    }
+
+    fn sorted_paths(mut paths: Vec<String>) -> Vec<String> {
+        paths.sort();
+        paths
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_files_under_removes_folder_rows_only() {
+        let db = Db::open_in_memory().await.unwrap();
+        let rows: Vec<FileRow> = ["/data/docs", "/data/docs/a", "/data/docs/sub/b", "/data/docsx/c", "/data/other"]
+            .iter()
+            .map(|p| file_row(p, 1))
+            .collect();
+        db.upsert_files(&rows).await.unwrap();
+        let removed = db.delete_files_under("/data/docs", &[]).await.unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(
+            sorted_paths(db.get_all_file_paths().await.unwrap()),
+            vec!["/data/docsx/c".to_string(), "/data/other".to_string()],
+            "a sibling folder sharing the name prefix must survive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_files_under_keeps_listed_subfolders() {
+        let db = Db::open_in_memory().await.unwrap();
+        let rows: Vec<FileRow> = ["/data/a", "/data/keep/b", "/data/keep/deep/c"]
+            .iter()
+            .map(|p| file_row(p, 1))
+            .collect();
+        db.upsert_files(&rows).await.unwrap();
+        let removed = db.delete_files_under("/data", &["/data/keep".to_string()]).await.unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(
+            sorted_paths(db.get_all_file_paths().await.unwrap()),
+            vec!["/data/keep/b".to_string(), "/data/keep/deep/c".to_string()]
+        );
+    }
+
+    #[test]
+    fn folder_prefix_adds_one_separator() {
+        assert_eq!(folder_prefix("/"), "/");
+        assert_eq!(folder_prefix("C:\\"), "C:\\");
+        assert_eq!(folder_prefix("/a/b"), format!("/a/b{}", std::path::MAIN_SEPARATOR));
     }
 }
