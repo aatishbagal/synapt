@@ -21,6 +21,7 @@ import { PathBreadcrumb } from '../components/PathBreadcrumb';
 import { PathResults } from '../components/PathResults';
 import { ClipList } from '../components/ClipList';
 import { ShortcutGuide } from '../components/ShortcutGuide';
+import { TestBuildBadge } from '../components/TestBuildBadge';
 import { formatHotkey, isMacPlatform, shortcutGroups } from '../utils/shortcuts';
 import { useLatestAnswer } from '../hooks/useLatestAnswer';
 import {
@@ -785,7 +786,8 @@ export const Overlay: React.FC = () => {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 min-w-0">
+          <TestBuildBadge />
           <button
             type="button"
             onClick={openGuide}
