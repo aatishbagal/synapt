@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod build_info;
 mod commands;
 mod hotkey;
 mod crash;
@@ -69,6 +70,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+
+    let build = build_info::current();
+    tracing::info!(
+        "{} {} ({}, commit {})",
+        crash::APP_NAME,
+        env!("CARGO_PKG_VERSION"),
+        build.label.as_deref().map_or("no test build label".to_string(), |l| format!("test build {l}")),
+        build.commit_text().as_deref().unwrap_or("unknown"),
+    );
 
     let db = Arc::new(Db::open().await?);
     let identity = Arc::new(trust::init_identity(&db).await?);
@@ -438,6 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::check_for_update,
             commands::install_update,
             commands::get_app_version,
+            commands::get_build_label,
             commands::get_whats_new,
             commands::get_last_seen_version,
             commands::set_last_seen_version,

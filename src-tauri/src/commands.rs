@@ -1413,6 +1413,13 @@ pub fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Test build label and source commit embedded at compile time. Separate
+/// from [`get_app_version`] so the update check and What's New never see it.
+#[tauri::command]
+pub fn get_build_label() -> crate::build_info::BuildLabel {
+    crate::build_info::current()
+}
+
 /// Settings key holding the last version whose What's New the user has seen.
 const LAST_SEEN_VERSION_KEY: &str = "last_seen_version";
 
@@ -1775,13 +1782,22 @@ pub async fn open_crash_report_email(content: String, app: tauri::AppHandle) -> 
 
 /// Build the mailto: URL for a crash report with `content` as its details.
 fn crash_report_mailto(content: &str) -> String {
+    crash_report_mailto_for(content, &crate::build_info::current())
+}
+
+/// [`crash_report_mailto`] for a given build, so tests can pass a label.
+fn crash_report_mailto_for(content: &str, build: &crate::build_info::BuildLabel) -> String {
     let app = crate::crash::APP_NAME;
     let version = env!("CARGO_PKG_VERSION");
     let os = os_label();
     let content = tail_chars(content, CRASH_REPORT_MAX_CHARS);
-    let subject = format!("Crash report - {app} v{version} - {os}");
+    let (subject_build, body_build) = match (build.label.as_deref(), build.summary()) {
+        (Some(label), Some(summary)) => (format!(" ({label})"), format!(" ({summary})")),
+        _ => (String::new(), String::new()),
+    };
+    let subject = format!("Crash report - {app} v{version}{subject_build} - {os}");
     let body = format!(
-        "Hi,\n\nI encountered a crash in {app} v{version} on {os}.\n\n\
+        "Hi,\n\nI encountered a crash in {app} v{version}{body_build} on {os}.\n\n\
          Crash details:\n\n{content}\n\n---\n\
          This report was generated automatically from the crash log."
     );
@@ -1916,5 +1932,18 @@ mod tests {
         assert_eq!(url.matches('&').count(), 1);
         assert!(url.contains("a%20%26%20b%20%3Fsubject%3Dx"));
         assert!(url.contains(crate::crash::APP_NAME));
+    }
+
+    #[test]
+    fn crash_report_mailto_names_the_test_build_only_when_labelled() {
+        let none = crate::build_info::build_label(None, Some("a1b2c3d"), false);
+        let url = crash_report_mailto_for("x", &none);
+        assert!(!url.contains("test%20build"));
+
+        let labelled = crate::build_info::build_label(Some("0.7.0-beta.1"), Some("a1b2c3d"), true);
+        let url = crash_report_mailto_for("x", &labelled);
+        let (subject, body) = url.split_once("&body=").unwrap();
+        assert!(subject.contains("%280.7.0-beta.1%29"));
+        assert!(body.contains("test%20build%200.7.0-beta.1%2C%20commit%20a1b2c3d%20with%20uncommitted%20changes"));
     }
 }

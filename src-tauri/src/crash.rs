@@ -27,23 +27,11 @@ pub fn install_panic_hook() {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown location".to_string());
 
-        let report = format!(
-            "{APP_NAME} crash report\n\
-             ===================\n\
-             Version:   {}\n\
-             Timestamp: {}\n\
-             OS:        {} {}\n\
-             \n\
-             Panic location: {location}\n\
-             Panic message:  {}\n\
-             \n\
-             Please report this at {ISSUES_URL}\n\
-             Attach this file when filing the report.\n\n",
-            env!("CARGO_PKG_VERSION"),
-            chrono::Utc::now().to_rfc3339(),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            payload_message(info),
+        let report = format_report(
+            &chrono::Utc::now().to_rfc3339(),
+            &location,
+            &payload_message(info),
+            &crate::build_info::current(),
         );
 
         // Deliberately not `tracing` here: the panic may have come from inside
@@ -54,6 +42,40 @@ pub fn install_panic_hook() {
             Err(e) => eprintln!("Could not write crash log: {e}"),
         }
     }));
+}
+
+/// The text appended to the crash log for one panic.
+fn format_report(
+    timestamp: &str,
+    location: &str,
+    message: &str,
+    build: &crate::build_info::BuildLabel,
+) -> String {
+    let mut header = format!(
+        "{APP_NAME} crash report\n\
+         ===================\n\
+         Version:   {}\n",
+        env!("CARGO_PKG_VERSION"),
+    );
+    if let Some(label) = &build.label {
+        header.push_str(&format!("Build:     {label}\n"));
+    }
+    if let Some(commit) = build.commit_text() {
+        header.push_str(&format!("Commit:    {commit}\n"));
+    }
+    format!(
+        "{header}\
+         Timestamp: {timestamp}\n\
+         OS:        {} {}\n\
+         \n\
+         Panic location: {location}\n\
+         Panic message:  {message}\n\
+         \n\
+         Please report this at {ISSUES_URL}\n\
+         Attach this file when filing the report.\n\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 /// Absolute path of the crash log, whether or not it exists yet.
@@ -102,6 +124,29 @@ mod tests {
         std::env::temp_dir()
             .join(format!("synapt_crash_{}", uuid::Uuid::new_v4()))
             .join("crash.log")
+    }
+
+    #[test]
+    fn report_header_lists_test_build_and_commit() {
+        let build = crate::build_info::build_label(Some("0.7.0-beta.1"), Some("a1b2c3d"), true);
+        let report = format_report("2026-12-03T00:00:00Z", "src/x.rs:1:1", "boom", &build);
+        let expected_head = format!(
+            "{APP_NAME} crash report\n===================\nVersion:   {}\n\
+             Build:     0.7.0-beta.1\nCommit:    a1b2c3d with uncommitted changes\n\
+             Timestamp: 2026-12-03T00:00:00Z\n",
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert!(report.starts_with(&expected_head), "{report}");
+        assert!(report.contains("Panic message:  boom\n"));
+    }
+
+    #[test]
+    fn report_header_omits_build_line_without_a_label() {
+        let build = crate::build_info::build_label(None, None, false);
+        let report = format_report("t", "l", "m", &build);
+        assert!(!report.contains("Build:"));
+        assert!(!report.contains("Commit:"));
+        assert!(report.contains(&format!("Version:   {}\nTimestamp: t\n", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]
