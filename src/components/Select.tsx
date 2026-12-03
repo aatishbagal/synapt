@@ -10,12 +10,14 @@ interface SelectProps {
   options: SelectOption[];
   onChange: (value: string) => void;
   disabled?: boolean;
+  /** Accessible name for the trigger, such as the row's label. */
+  label?: string;
 }
 
 /// Custom dropdown that renders its popup inside the webview so it inherits the
 /// app theme. Native <select> popups are OS-controlled and render with a white
 /// background on Linux/Windows dark themes.
-export function Select({ value, options, onChange, disabled }: SelectProps) {
+export function Select({ value, options, onChange, disabled, label }: SelectProps) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const selectedLabel = options.find(o => o.value === value)?.label ?? value;
@@ -42,6 +44,8 @@ export function Select({ value, options, onChange, disabled }: SelectProps) {
         type="button"
         onClick={() => !disabled && setOpen(o => !o)}
         disabled={disabled}
+        aria-label={label ? `${label}: ${selectedLabel}` : undefined}
+        aria-expanded={open}
         style={{
           width: '100%',
           background: 'var(--surface)',
