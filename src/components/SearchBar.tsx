@@ -234,6 +234,12 @@ export const SearchBar: React.FC<Props> = ({
           value={value}
           onChange={e => onValueChange(e.target.value)}
           onKeyDown={handleKeyDown}
+          // Paths, app names and clip filters are not prose: macOS would
+          // otherwise autocorrect "synapt/" to "synaptic/".
+          spellCheck={false}
+          autoCorrect="off"
+          autoCapitalize="off"
+          autoComplete="off"
           aria-label="Search"
           placeholder={
             selectedDevice

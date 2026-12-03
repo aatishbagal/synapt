@@ -39,6 +39,9 @@ export function initialPathSelection(input: string, listing: PathListing): numbe
  */
 export function goUpTarget(input: string, listing: PathListing | null): string | null {
   if (!filterIsEmpty(input) || !isCurrentListing(listing, input)) return null;
+  // A file typed as a folder: Backspace removes the separator, which is what
+  // the message on screen tells the user to do.
+  if (listing.error === 'not_a_directory') return null;
   if (listing.error !== null) {
     const deepest = listing.breadcrumb[listing.breadcrumb.length - 1];
     return deepest && deepest.completion !== input ? deepest.completion : null;

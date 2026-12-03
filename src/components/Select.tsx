@@ -20,6 +20,7 @@ interface SelectProps {
 export function Select({ value, options, onChange, disabled, label }: SelectProps) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const selectedLabel = options.find(o => o.value === value)?.label ?? value;
 
   useEffect(() => {
@@ -41,6 +42,7 @@ export function Select({ value, options, onChange, disabled, label }: SelectProp
   return (
     <div ref={ref} style={{ position: 'relative', display: 'inline-block', minWidth: 112 }}>
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => !disabled && setOpen(o => !o)}
         disabled={disabled}
@@ -96,6 +98,8 @@ export function Select({ value, options, onChange, disabled, label }: SelectProp
               onClick={() => {
                 onChange(opt.value);
                 setOpen(false);
+                // The option is about to disappear; keep keyboard focus in place.
+                triggerRef.current?.focus();
               }}
               style={{
                 width: '100%',

@@ -47,6 +47,11 @@ export const PathEntryList: React.FC<Props> = ({
     selectedRowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedIndex]);
 
+  // An action menu opens under its row; bring the row and its menu into view.
+  useEffect(() => {
+    if (expandedPath) selectedRowRef.current?.parentElement?.scrollIntoView({ block: 'nearest' });
+  }, [expandedPath]);
+
   return (
     <div role="listbox" aria-label="Folder contents" style={{ position: 'relative' }}>
       <AnimatePresence mode="popLayout">

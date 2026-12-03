@@ -67,6 +67,11 @@ export const ResultList: React.FC<Props> = ({
     selectedRowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedIndex]);
 
+  // An action menu opens under its row; bring the row and its menu into view.
+  useEffect(() => {
+    if (expandedPath) selectedRowRef.current?.parentElement?.scrollIntoView({ block: 'nearest' });
+  }, [expandedPath]);
+
   // popLayout pops removed rows out of flow, so the wrapper must be positioned.
   return (
     <div role="listbox" aria-label="Results" style={{ position: 'relative' }}>
