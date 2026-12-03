@@ -216,6 +216,9 @@ pub struct Crumb {
     pub name: String,
     /// Full path up to and including the segment.
     pub path: String,
+    /// What the input becomes to list this folder; ends in a separator and
+    /// keeps a typed `~`.
+    pub completion: String,
 }
 
 /// One row of a listing.
@@ -238,10 +241,13 @@ pub struct PathEntry {
 pub struct PathListing {
     /// The input exactly as received, so the UI can drop stale answers.
     pub input: String,
-    /// The folder being listed, when one was resolved.
+    /// The folder being listed. When `error` is set, the deepest typed folder
+    /// that did resolve, so the UI can offer it.
     pub resolved_dir: Option<String>,
     /// The folder above `resolved_dir`.
     pub parent: Option<String>,
+    /// What the input becomes to list `parent`; ends in a separator.
+    pub parent_completion: Option<String>,
     /// Segments of `resolved_dir`, each with its full path.
     pub breadcrumb: Vec<Crumb>,
     /// Matching rows, at most the limit.
@@ -256,6 +262,8 @@ pub struct PathListing {
     pub ambiguous: bool,
     /// Why nothing could be listed.
     pub error: Option<PathErrorKind>,
+    /// The typed segment that could not be resolved, when `error` comes from one.
+    pub failed_segment: Option<String>,
 }
 
 impl PathListing {
@@ -264,6 +272,7 @@ impl PathListing {
             input: input.to_string(),
             resolved_dir: None,
             parent: None,
+            parent_completion: None,
             breadcrumb: Vec::new(),
             entries: Vec::new(),
             total: 0,
@@ -271,6 +280,7 @@ impl PathListing {
             exact: false,
             ambiguous: false,
             error: None,
+            failed_segment: None,
         }
     }
 
@@ -421,8 +431,34 @@ fn resolve_segment(dir: &Path, segment: &str) -> Result<PathBuf, ResolveError> {
     }
 }
 
-fn resolve_all(base: PathBuf, segments: &[String]) -> Result<PathBuf, ResolveError> {
-    segments.iter().try_fold(base, |dir, seg| resolve_segment(&dir, seg))
+/// Why a typed folder path stopped resolving, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolveFailure {
+    kind: ResolveError,
+    /// The deepest folder that did resolve.
+    deepest: PathBuf,
+    /// The segment that failed under `deepest`.
+    segment: String,
+}
+
+fn resolve_all(base: PathBuf, segments: &[String]) -> Result<PathBuf, ResolveFailure> {
+    segments.iter().try_fold(base, |dir, seg| {
+        resolve_segment(&dir, seg).map_err(|kind| ResolveFailure {
+            kind,
+            deepest: dir.clone(),
+            segment: seg.clone(),
+        })
+    })
+}
+
+/// A failed listing that still names the folder it reached and the segment
+/// it could not resolve.
+fn failed_at(input: &str, failure: ResolveFailure, root: &PathRoot, ctx: &ListContext) -> PathListing {
+    PathListing {
+        error: Some(failure.kind.into()),
+        failed_segment: Some(failure.segment),
+        ..framed(input, &failure.deepest, root, ctx)
+    }
 }
 
 fn root_path(root: &PathRoot, ctx: &ListContext) -> Option<PathBuf> {
@@ -450,14 +486,24 @@ pub fn list(input: &str, ctx: &ListContext, aliases: Option<Vec<AliasCandidate>>
     let resolved = match aliases {
         Some(candidates) if !parsed.dirs.is_empty() => {
             let rest = &parsed.dirs[1..];
-            let survivors: Vec<PathBuf> = candidates
-                .into_iter()
-                .take(ALIAS_CANDIDATE_LIMIT)
-                .filter_map(|c| resolve_all(c.path, rest).ok())
-                .collect();
+            let mut first_failure: Option<ResolveFailure> = None;
+            let mut survivors: Vec<PathBuf> = Vec::new();
+            for candidate in candidates.into_iter().take(ALIAS_CANDIDATE_LIMIT) {
+                match resolve_all(candidate.path, rest) {
+                    Ok(dir) => survivors.push(dir),
+                    Err(failure) => {
+                        first_failure.get_or_insert(failure);
+                    }
+                }
+            }
             match survivors.len() {
-                0 => return PathListing::failed(input, PathErrorKind::NotFound),
-                1 => survivors.into_iter().next().ok_or(ResolveError::NotFound),
+                // No indexed folder has that name: the first segment is what failed.
+                0 => Err(first_failure.unwrap_or(ResolveFailure {
+                    kind: ResolveError::NotFound,
+                    deepest: root.clone(),
+                    segment: parsed.dirs[0].clone(),
+                })),
+                1 => Ok(survivors.remove(0)),
                 _ => return ambiguous_listing(input, survivors, &parsed.filter, ctx),
             }
         }
@@ -465,7 +511,7 @@ pub fn list(input: &str, ctx: &ListContext, aliases: Option<Vec<AliasCandidate>>
     };
     let dir = match resolved {
         Ok(dir) => dir,
-        Err(e) => return PathListing::failed(input, e.into()),
+        Err(failure) => return failed_at(input, failure, &parsed.root, ctx),
     };
 
     // The full typed path names a file: show it as the single entry.
@@ -473,7 +519,7 @@ pub fn list(input: &str, ctx: &ListContext, aliases: Option<Vec<AliasCandidate>>
         let candidate = dir.join(&parsed.filter);
         if let Ok(meta) = std::fs::metadata(&candidate) {
             if meta.is_file() {
-                let mut listing = framed(input, &dir, ctx);
+                let mut listing = framed(input, &dir, &parsed.root, ctx);
                 listing.entries = vec![entry_for(&candidate, false, &parsed.root, ctx)];
                 listing.total = 1;
                 return listing;
@@ -510,7 +556,7 @@ fn list_exact(input: &str, inner: &str, ctx: &ListContext) -> PathListing {
         listing
     } else {
         let parent = full.parent().map(Path::to_path_buf).unwrap_or_else(|| full.clone());
-        let mut listing = framed(input, &parent, ctx);
+        let mut listing = framed(input, &parent, &parsed.root, ctx);
         listing.entries = vec![entry_for(&full, false, &parsed.root, ctx)];
         listing.total = 1;
         listing
@@ -541,16 +587,18 @@ fn ambiguous_listing(input: &str, dirs: Vec<PathBuf>, filter: &str, ctx: &ListCo
 }
 
 /// A listing with the folder, parent and breadcrumb filled in.
-fn framed(input: &str, dir: &Path, _ctx: &ListContext) -> PathListing {
+fn framed(input: &str, dir: &Path, root: &PathRoot, ctx: &ListContext) -> PathListing {
+    let parent = dir.parent();
     PathListing {
         resolved_dir: Some(dir.to_string_lossy().to_string()),
-        parent: dir.parent().map(|p| p.to_string_lossy().to_string()),
-        breadcrumb: breadcrumb(dir),
+        parent: parent.map(|p| p.to_string_lossy().to_string()),
+        parent_completion: parent.map(|p| completion_for(p, true, root, ctx)),
+        breadcrumb: breadcrumb(dir, root, ctx),
         ..PathListing::empty(input)
     }
 }
 
-fn breadcrumb(dir: &Path) -> Vec<Crumb> {
+fn breadcrumb(dir: &Path, root: &PathRoot, ctx: &ListContext) -> Vec<Crumb> {
     let mut crumbs: Vec<Crumb> = dir
         .ancestors()
         .map(|p| Crumb {
@@ -559,6 +607,7 @@ fn breadcrumb(dir: &Path) -> Vec<Crumb> {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| p.to_string_lossy().to_string()),
             path: p.to_string_lossy().to_string(),
+            completion: completion_for(p, true, root, ctx),
         })
         .collect();
     crumbs.reverse();
@@ -620,7 +669,7 @@ fn match_rank(name_lower: &str, filter_lower: &str) -> Option<u8> {
 }
 
 fn read_listing(input: &str, dir: &Path, filter: &str, root: &PathRoot, ctx: &ListContext) -> PathListing {
-    let mut listing = framed(input, dir, ctx);
+    let mut listing = framed(input, dir, root, ctx);
     let reader = match std::fs::read_dir(dir) {
         Ok(r) => r,
         Err(e) => {
@@ -968,8 +1017,58 @@ mod tests {
         assert_eq!(both.entries.len(), 2);
         assert!(both.entries.iter().all(|e| e.is_dir && e.completion.ends_with('/')));
 
-        let none = list("/docs/missing/", &ctx, Some(vec![AliasCandidate { path: two, is_root: false }]));
+        let none = list("/docs/missing/", &ctx, Some(vec![AliasCandidate { path: two.clone(), is_root: false }]));
         assert_eq!(none.error, Some(PathErrorKind::NotFound));
+        // The failure names the missing segment under the candidate that resolved.
+        assert_eq!(none.failed_segment.as_deref(), Some("missing"));
+        assert_eq!(none.resolved_dir.as_deref(), two.to_str());
+
+        // No indexed folder with that name: the first segment is the one that failed.
+        let unknown = list("/nothing/", &ctx, Some(Vec::new()));
+        assert_eq!(unknown.error, Some(PathErrorKind::NotFound));
+        assert_eq!(unknown.failed_segment.as_deref(), Some("nothing"));
+        assert_eq!(unknown.resolved_dir.as_deref(), root.to_str());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn failures_report_the_deepest_folder_and_the_failed_segment() {
+        let root = temp_dir("failure");
+        std::fs::create_dir_all(root.join("a").join("b")).expect("mkdir");
+        touch(&root.join("a").join("file.txt"));
+        let ctx = ctx_with(&root);
+
+        let missing = list("/a/b/nope/x", &ctx, None);
+        assert_eq!(missing.error, Some(PathErrorKind::NotFound));
+        assert_eq!(missing.failed_segment.as_deref(), Some("nope"));
+        assert!(missing.resolved_dir.as_deref().is_some_and(|d| d.ends_with("b")));
+        assert!(missing.entries.is_empty());
+
+        let file = list("/a/file.txt/", &ctx, None);
+        assert_eq!(file.error, Some(PathErrorKind::NotADirectory));
+        assert_eq!(file.failed_segment.as_deref(), Some("file.txt"));
+
+        // A successful listing has no failed segment.
+        assert_eq!(list("/a/", &ctx, None).failed_segment, None);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn crumbs_and_parent_carry_completions_that_keep_the_tilde() {
+        let root = temp_dir("crumbs");
+        std::fs::create_dir_all(root.join("Docs").join("Work")).expect("mkdir");
+        let ctx = ctx_with(&root);
+
+        let home = list("~/Docs/Work/", &ctx, None);
+        assert_eq!(home.parent_completion.as_deref(), Some("~/Docs/"));
+        let tail: Vec<&str> = home.breadcrumb.iter().rev().take(3).map(|c| c.completion.as_str()).collect();
+        assert_eq!(tail, vec!["~/Docs/Work/", "~/Docs/", "~/"]);
+        assert!(home.breadcrumb.iter().all(|c| c.completion.ends_with('/')));
+
+        let abs = list("/Docs/", &ctx, None);
+        let expected = format!("{}/", root.to_string_lossy());
+        assert_eq!(abs.parent_completion.as_deref(), Some(expected.as_str()));
+        assert_eq!(abs.breadcrumb.first().map(|c| c.completion.as_str()), Some("/"));
         std::fs::remove_dir_all(root).ok();
     }
 

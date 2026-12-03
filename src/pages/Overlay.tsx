@@ -17,7 +17,10 @@ import { WhatsNewModal, WhatsNewEntry } from '../components/WhatsNewModal';
 import { SetupFlow } from '../components/SetupFlow';
 import { UpdateNotice } from '../components/UpdateNotice';
 import { useUpdateNotice } from '../hooks/useUpdateNotice';
-import { Peer, SearchResult, TrustedPeer, DeviceOption, IndexProgress, IpcStatus } from '../types';
+import { PathBreadcrumb } from '../components/PathBreadcrumb';
+import { PathResults } from '../components/PathResults';
+import { useLatestAnswer } from '../hooks/useLatestAnswer';
+import { Peer, SearchResult, TrustedPeer, DeviceOption, IpcStatus, PathEntry, PathListing } from '../types';
 import { useTheme } from '../hooks/useTheme';
 import { useEntranceOnShow } from '../hooks/useEntranceOnShow';
 import { OVERLAY_ENTER } from '../animations';
@@ -32,6 +35,23 @@ import {
   selectionForResults,
 } from '../utils/selection';
 import { describeError } from '../utils/errors';
+import {
+  goUpTarget,
+  initialPathSelection,
+  isCurrentListing,
+  separatorAccept,
+  tabCompletion,
+} from '../utils/pathKeys';
+
+/** Debounce for path listings: short, since listing a folder is local and fast. */
+const PATH_DEBOUNCE_MS = 60;
+
+function listPath(input: string): Promise<PathListing> {
+  return invoke<PathListing>('list_path_entries', { input }).catch(e => {
+    console.error('Failed to list a path:', e);
+    throw e;
+  });
+}
 
 interface IncomingPair {
   device_id: string;
@@ -57,8 +77,6 @@ export const Overlay: React.FC = () => {
   const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [noIndexedDirs, setNoIndexedDirs] = useState(false);
-  const [foldersIndexed, setFoldersIndexed] = useState<boolean | null>(null);
-  const [rescanning, setRescanning] = useState(false);
 
   const [availableDevices, setAvailableDevices] = useState<DeviceOption[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<DeviceOption | null>(null);
@@ -166,11 +184,28 @@ export const Overlay: React.FC = () => {
     [availableDevices, deviceFilter],
   );
 
-  // A leading '/' means folder search, both locally and on a tagged remote
-  // device (the remote engine routes '/' queries to a directory-only search).
-  const isFolderQuery =
-    parsedInput.mode === 'folder' ||
-    (selectedDevice !== null && parsedInput.query.startsWith('/'));
+  // On a tagged remote device a leading '/' is still the remote folder search
+  // (the remote engine routes '/' queries to a directory-only search). Locally
+  // a path shape is terminal-style path search instead.
+  const isFolderQuery = selectedDevice !== null && parsedInput.query.startsWith('/');
+
+  // --- Path search ---
+  const isPathMode = parsedInput.mode === 'path';
+  const pathAnswer = useLatestAnswer<PathListing>(
+    isPathMode && !showDevicePicker ? inputValue : null,
+    listPath,
+    PATH_DEBOUNCE_MS,
+  );
+  // The newest listing stays on screen while the next one loads, so the list
+  // does not flicker; keys act only on the listing for the current input.
+  const shownListing = isPathMode ? pathAnswer.data : null;
+  const pathEntries = shownListing?.entries ?? [];
+  const [pathIndex, setPathIndex] = useState(-1);
+  // Whether the user moved the path highlight with the arrow keys since the
+  // input last changed. Only then does typing a separator accept a folder.
+  const [pathArrowMoved, setPathArrowMoved] = useState(false);
+  // Enter pressed before the current input's listing arrived.
+  const pendingPathEnterRef = useRef(false);
 
   // Reconcile the theme against the persisted setting on mount (the theme is
   // changed from Settings; the overlay only applies it).
@@ -240,7 +275,25 @@ export const Overlay: React.FC = () => {
     setUserMoved(false);
     setUserKey(null);
     pendingEnterRef.current = false;
+    setPathArrowMoved(false);
+    pendingPathEnterRef.current = false;
   }, [inputValue, selectedDevice]);
+
+  // A listing for the current input sets the path highlight, then runs a
+  // queued Enter against it.
+  useEffect(() => {
+    const listing = pathAnswer.data;
+    if (!isCurrentListing(listing, inputValue)) return;
+    const next = initialPathSelection(inputValue, listing);
+    setPathIndex(next);
+    if (pendingPathEnterRef.current) {
+      pendingPathEnterRef.current = false;
+      const entry = listing.entries[next];
+      if (entry) choosePathEntry(entry);
+    }
+    // Runs only when a listing arrives; the input is read as of that render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathAnswer.data]);
 
   // Decide the highlight for each new result set, and run a queued Enter.
   useEffect(() => {
@@ -261,34 +314,6 @@ export const Overlay: React.FC = () => {
     // that render on purpose.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [results]);
-
-  // Check folder-search readiness when entering folder mode, and refresh it when
-  // an index scan completes (so the rescan nudge clears itself).
-  useEffect(() => {
-    if (parsedInput.mode === 'folder') {
-      invoke<boolean>('dirs_indexed').then(setFoldersIndexed).catch(() => setFoldersIndexed(null));
-    }
-  }, [parsedInput.mode]);
-
-  useEffect(() => {
-    const unlisten = listen<IndexProgress>('index-progress', e => {
-      if (e.payload.phase.type === 'Complete') {
-        setRescanning(false);
-        invoke<boolean>('dirs_indexed').then(setFoldersIndexed).catch(() => undefined);
-      }
-    });
-    return () => {
-      unlisten.then(fn => fn());
-    };
-  }, []);
-
-  const triggerFolderRescan = () => {
-    setRescanning(true);
-    invoke('trigger_reindex').catch(e => {
-      setRescanning(false);
-      setError(describeError(e, 'Could not start the rescan. Try again from Settings.'));
-    });
-  };
 
   // Open the @ device picker while the input begins with @ and no device is yet
   // selected. The @settings shortcut still routes to Settings, so it is excluded.
@@ -346,7 +371,8 @@ export const Overlay: React.FC = () => {
       nav('/settings');
       return;
     }
-    if (mode === 'calc' || mode === 'remote' || query.length === 0) {
+    // Path and clipboard modes fetch their own answers.
+    if (mode === 'calc' || mode === 'remote' || mode === 'path' || mode === 'clip' || query.length === 0) {
       setResults([]);
       setError(null);
       return;
@@ -356,9 +382,7 @@ export const Overlay: React.FC = () => {
     const handle = setTimeout(async () => {
       setLoading(true);
       try {
-        const r = await invoke<SearchResult[]>('search_local', {
-          query: mode === 'folder' ? '/' + query : query,
-        });
+        const r = await invoke<SearchResult[]>('search_local', { query });
         if (!isCurrent()) return;
         searchPendingRef.current = false;
         setResults(r);
@@ -391,6 +415,38 @@ export const Overlay: React.FC = () => {
     }
   };
 
+  // Enter on a folder lists it; Enter on a file opens it like a search result.
+  const choosePathEntry = (entry: PathEntry) => {
+    if (entry.is_dir) {
+      setInputValue(entry.completion);
+      searchInputRef.current?.focus();
+    } else {
+      runThenHide(invoke('open_file_path', { path: entry.path }), `Could not open ${entry.name}.`);
+    }
+  };
+
+  const navigatePath = (input: string) => {
+    setInputValue(input);
+    searchInputRef.current?.focus();
+  };
+
+  // Tab completes, Backspace on an empty name goes up a folder, and a typed
+  // separator accepts a folder the user arrowed to. Anything else edits text.
+  const handlePathKey = (key: string, caretAtEnd: boolean, shiftKey: boolean): boolean => {
+    if (!isPathMode) return false;
+    let next: string | null = null;
+    if (key === 'Tab' && !shiftKey) {
+      next = tabCompletion(inputValue, pathAnswer.data, pathIndex);
+    } else if (key === 'Backspace' && caretAtEnd) {
+      next = goUpTarget(inputValue, pathAnswer.data);
+    } else if ((key === '/' || key === '\\') && caretAtEnd) {
+      next = separatorAccept(key, inputValue, pathAnswer.data, pathIndex, pathArrowMoved);
+    }
+    if (next === null) return false;
+    setInputValue(next);
+    return true;
+  };
+
   // Keyboard navigation is driven from the search input (which retains focus
   // throughout) so the user can keep refining the query while browsing results.
   // Any keyboard or mouse move is the user's choice and is kept when results
@@ -404,15 +460,36 @@ export const Overlay: React.FC = () => {
   };
 
   const handleArrowDown = () => {
+    if (isPathMode) {
+      setPathArrowMoved(true);
+      setPathIndex(stepDown(pathIndex, pathEntries.length));
+      return;
+    }
     moveSelection(stepDown(selectedIndex, results.length));
   };
 
   const handleArrowUp = () => {
-    moveSelection(stepUp(selectedIndex));
+    if (isPathMode) {
+      setPathArrowMoved(true);
+      setPathIndex(stepUp(pathIndex));
+    } else {
+      moveSelection(stepUp(selectedIndex));
+    }
     searchInputRef.current?.focus();
   };
 
   const handleEnter = () => {
+    if (isPathMode) {
+      const listing = pathAnswer.data;
+      if (!isCurrentListing(listing, inputValue)) {
+        // Wait for this input's listing, unless its request already failed.
+        if (pathAnswer.error === null) pendingPathEnterRef.current = true;
+        return;
+      }
+      const entry = listing.entries[pathIndex];
+      if (entry) choosePathEntry(entry);
+      return;
+    }
     // The shown results are from an older query: wait for the current one
     // rather than open a row the user may not mean.
     if (searchPendingRef.current && !userMoved && !selectedDevice && autoSelect !== 'off') {
@@ -462,8 +539,17 @@ export const Overlay: React.FC = () => {
     searchInputRef.current?.focus();
   };
 
-  // Right-arrow file action expansion (local files only).
+  // Right-arrow file action expansion (local files only). Folders in path
+  // search have none: Enter lists them.
   const expandActions = () => {
+    if (isPathMode) {
+      const entry = pathEntries[pathIndex];
+      if (entry && !entry.is_dir && !shownListing?.ambiguous) {
+        setExpandedResultPath(entry.path);
+        setExpandedActionIndex(0);
+      }
+      return;
+    }
     const result = results[selectedIndex];
     if (selectedIndex >= 0 && result && result.result_type === 'File' && !selectedDevice) {
       setExpandedResultPath(result.path);
@@ -497,7 +583,7 @@ export const Overlay: React.FC = () => {
 
   useEffect(() => {
     setExpandedResultPath(null);
-  }, [selectedIndex]);
+  }, [selectedIndex, pathIndex]);
 
   const selectDevice = (device: DeviceOption) => {
     setSelectedDevice(device);
@@ -533,8 +619,10 @@ export const Overlay: React.FC = () => {
     setInputValue('');
   };
 
+  // Escape that a picker, action menu or confirmation already handled stops
+  // there; only an unhandled Escape hides the overlay.
   const handleRootKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.defaultPrevented) {
       e.preventDefault();
       invoke('hide_window').catch(() => {});
     }
@@ -542,10 +630,11 @@ export const Overlay: React.FC = () => {
 
   const hasQuery = parsedInput.query.length > 0;
   const currentResult = selectedIndex >= 0 ? results[selectedIndex] : undefined;
+  const currentEntry = isPathMode && pathIndex >= 0 ? pathEntries[pathIndex] : undefined;
   const canExpand =
-    !!currentResult &&
-    currentResult.result_type === 'File' &&
-    !selectedDevice &&
+    (isPathMode
+      ? !!currentEntry && !currentEntry.is_dir && !shownListing?.ambiguous
+      : !!currentResult && currentResult.result_type === 'File' && !selectedDevice) &&
     expandedResultPath === null &&
     sendToDevicesPath === null;
 
@@ -601,7 +690,7 @@ export const Overlay: React.FC = () => {
           onClearDevice={clearDevice}
           showDevicePicker={showDevicePicker}
           canExpand={canExpand}
-          expandNeedsCaretAtEnd={!userMoved}
+          expandNeedsCaretAtEnd={isPathMode ? !pathArrowMoved : !userMoved}
           expanded={expandedResultPath !== null}
           onArrowDown={handleArrowDown}
           onArrowUp={handleArrowUp}
@@ -618,6 +707,7 @@ export const Overlay: React.FC = () => {
             if (expandedResultPath) executeExpandedAction(expandedResultPath, expandedActionIndex);
           }}
           onExpandCollapse={() => setExpandedResultPath(null)}
+          onModeKey={handlePathKey}
         />
         {showDevicePicker && (
           <DevicePicker
@@ -629,7 +719,15 @@ export const Overlay: React.FC = () => {
         )}
       </div>
 
-      <SearchLoadingBar visible={remoteSearchLoading} />
+      {isPathMode && shownListing && (
+        <PathBreadcrumb
+          crumbs={shownListing.breadcrumb}
+          onNavigate={navigatePath}
+          onEscape={() => searchInputRef.current?.focus()}
+        />
+      )}
+
+      <SearchLoadingBar visible={remoteSearchLoading || pathAnswer.slow} />
       <TransferCard />
 
       {/* Only on the idle screen, so it never competes with results. */}
@@ -659,7 +757,31 @@ export const Overlay: React.FC = () => {
             Searching...
           </p>
         )}
-        {!loading && !remoteSearchLoading && !error && results.length === 0 && hasQuery && parsedInput.mode !== 'calc' && (
+        {isPathMode && (
+          <PathResults
+            listing={shownListing}
+            failed={pathAnswer.error !== null}
+            selectedIndex={pathIndex}
+            onChoose={choosePathEntry}
+            onHover={setPathIndex}
+            onNavigate={navigatePath}
+            expandedPath={expandedResultPath}
+            expandedActionIndex={expandedActionIndex}
+            onActionHover={setExpandedActionIndex}
+            onActionExecute={executeExpandedAction}
+            sendToDevicesPath={sendToDevicesPath}
+            devices={availableDevices}
+            onCloseSendToDevices={closeSendToDevices}
+          />
+        )}
+        {!loading &&
+          !remoteSearchLoading &&
+          !error &&
+          results.length === 0 &&
+          hasQuery &&
+          parsedInput.mode !== 'calc' &&
+          parsedInput.mode !== 'path' &&
+          parsedInput.mode !== 'clip' && (
           selectedDevice ? (
             <EmptyState
               title={`No shared results from ${selectedDevice.device_name}`}
@@ -671,29 +793,6 @@ export const Overlay: React.FC = () => {
                 </>
               }
             />
-          ) : parsedInput.mode === 'folder' ? (
-            foldersIndexed === false ? (
-              <EmptyState
-                title={rescanning ? 'Rescanning folders' : 'Folders are not indexed yet'}
-                detail={
-                  rescanning
-                    ? 'Folders will appear here when the scan finishes.'
-                    : 'A rescan adds folder names to the search index.'
-                }
-                action={
-                  !rescanning && (
-                    <button type="button" onClick={triggerFolderRescan} className="btn btn-primary">
-                      Rescan folders
-                    </button>
-                  )
-                }
-              />
-            ) : (
-              <EmptyState
-                title={`No folders match \u201c${parsedInput.query}\u201d`}
-                detail="Check the spelling, or search for files without the leading /."
-              />
-            )
           ) : noIndexedDirs ? (
             <EmptyState
               title="Nothing is indexed yet"
@@ -712,6 +811,7 @@ export const Overlay: React.FC = () => {
           )
         )}
         {!hasQuery &&
+          parsedInput.mode !== 'clip' &&
           !showDevicePicker &&
           !loading &&
           !remoteSearchLoading &&
@@ -722,7 +822,7 @@ export const Overlay: React.FC = () => {
               detail={
                 <div className="flex flex-col gap-1">
                   <p>Type to search files and apps</p>
-                  <p>/ to find folders</p>
+                  <p>/ or ~ to browse folders</p>
                   <p>@ to search a paired device</p>
                   <p>Right arrow on a file for actions</p>
                   <p>Type a calculation like 45 * 12</p>

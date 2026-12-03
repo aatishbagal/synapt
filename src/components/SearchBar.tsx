@@ -32,11 +32,18 @@ interface Props {
   onExpandArrowUp: () => void;
   onExpandEnter: () => void;
   onExpandCollapse: () => void;
+  /**
+   * Mode-specific keys (path search: Tab, Backspace, separators), asked
+   * before the defaults. Returns true when it handled the key. Not called
+   * during IME composition or with Ctrl, Alt or Command held.
+   */
+  onModeKey?: (key: string, caretAtEnd: boolean, shiftKey: boolean) => boolean;
 }
 
 const MODE_LABELS: Record<InputMode, string> = {
   local: 'Files and apps',
-  folder: 'Folder',
+  path: 'Path',
+  clip: 'Clipboard',
   remote: 'Remote',
   settings: 'Settings',
   calc: 'Calc',
@@ -65,6 +72,7 @@ export const SearchBar: React.FC<Props> = ({
   onExpandArrowUp,
   onExpandEnter,
   onExpandCollapse,
+  onModeKey,
 }) => {
   const [calcResult, setCalcResult] = useState<number | null>(null);
   const parsed = useMemo(() => parseInput(value, selectedDevice !== null), [value, selectedDevice]);
@@ -141,6 +149,22 @@ export const SearchBar: React.FC<Props> = ({
       return;
     }
 
+    const input = e.currentTarget;
+    const caretAtEnd =
+      input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
+
+    if (
+      onModeKey &&
+      !e.nativeEvent.isComposing &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      onModeKey(e.key, caretAtEnd, e.shiftKey)
+    ) {
+      e.preventDefault();
+      return;
+    }
+
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
@@ -153,9 +177,6 @@ export const SearchBar: React.FC<Props> = ({
       case 'ArrowRight':
         // Only hijack ArrowRight to expand file actions; otherwise let it move
         // the text cursor.
-        const input = e.currentTarget;
-        const caretAtEnd =
-          input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
         if (canExpand && (!expandNeedsCaretAtEnd || caretAtEnd)) {
           e.preventDefault();
           onArrowRight();
@@ -217,7 +238,7 @@ export const SearchBar: React.FC<Props> = ({
           placeholder={
             selectedDevice
               ? `Search on ${selectedDevice.device_name}...`
-              : 'Search files, apps, @device, /folder, or calculate...'
+              : 'Search files, apps, @device, /path, or calculate...'
           }
           className="flex-1 min-w-0 bg-transparent text-sm outline-none"
           style={{ color: 'var(--text)' }}

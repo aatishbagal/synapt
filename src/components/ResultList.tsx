@@ -3,6 +3,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { AppIcon } from './AppIcon';
 import { InlineConfirm } from './InlineConfirm';
 import { DeviceMultiSelect } from './DeviceMultiSelect';
+import { FileActionsMenu } from './FileActionsMenu';
+import { FileIcon, FolderIcon } from './FileGlyphs';
 import { SearchResult, DeviceOption } from '../types';
 import { RESULT_ITEM } from '../animations';
 
@@ -26,8 +28,6 @@ interface Props {
   resultsAreFolders?: boolean;
 }
 
-const FILE_ACTIONS = ['Open', 'Reveal in file manager', 'Send to devices'];
-
 // Only the first rows stagger in; later rows start at once so a long list
 // never makes the user wait for the entrance to finish.
 const STAGGER_CAP = 6;
@@ -38,35 +38,6 @@ function isRemote(source: SearchResult['source']): source is { Remote: { device_
 
 function sourceLabel(source: SearchResult['source']): string {
   return isRemote(source) ? source.Remote.device_name : 'Local';
-}
-
-/** Generic 16x16 document glyph with a folded top-right corner, for file rows. */
-function FileIcon(): React.ReactElement {
-  return (
-    <svg width={16} height={16} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
-      <path
-        d="M4 2H9L12 5V14H4Z"
-        stroke="var(--muted)"
-        strokeWidth="1.2"
-        strokeLinejoin="round"
-      />
-      <path d="M9 2V5H12" stroke="var(--muted)" strokeWidth="1.2" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-/** 16x16 folder glyph with a tab, for directory rows in folder search. */
-function FolderIcon(): React.ReactElement {
-  return (
-    <svg width={16} height={16} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
-      <path
-        d="M2 4.5C2 3.7 2.7 3 3.5 3H6L7.5 4.5H12.5C13.3 4.5 14 5.2 14 6V11.5C14 12.3 13.3 13 12.5 13H3.5C2.7 13 2 12.3 2 11.5V4.5Z"
-        stroke="var(--muted)"
-        strokeWidth="1.2"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
 }
 
 export const ResultList: React.FC<Props> = ({
@@ -174,41 +145,13 @@ export const ResultList: React.FC<Props> = ({
               </div>
 
               {expanded && !sending && (
-                <div
-                  role="menu"
-                  aria-label={`Actions for ${result.name}`}
-                  style={{
-                    backgroundColor: 'var(--surface)',
-                    borderRadius: '0 0 8px 8px',
-                    padding: '4px 0',
-                  }}
-                >
-                  {FILE_ACTIONS.map((label, actionIndex) => {
-                    const actionSelected = actionIndex === expandedActionIndex;
-                    return (
-                      <div
-                        key={label}
-                        role="menuitem"
-                        aria-current={actionSelected}
-                        onMouseEnter={() => onActionHover?.(actionIndex)}
-                        onClick={e => {
-                          e.stopPropagation();
-                          onActionExecute?.(result.path, actionIndex);
-                        }}
-                        // Left padding lines the label up with the row text above.
-                        className="cursor-pointer transition-colors"
-                        style={{
-                          padding: '8px 16px 8px 48px',
-                          fontSize: '13px',
-                          color: actionSelected ? 'var(--accent)' : 'var(--text)',
-                          backgroundColor: actionSelected ? 'var(--surface-hover)' : 'transparent',
-                        }}
-                      >
-                        {label}
-                      </div>
-                    );
-                  })}
-                </div>
+                <FileActionsMenu
+                  name={result.name}
+                  path={result.path}
+                  selectedIndex={expandedActionIndex}
+                  onHover={i => onActionHover?.(i)}
+                  onExecute={(path, i) => onActionExecute?.(path, i)}
+                />
               )}
 
               {sending && (
