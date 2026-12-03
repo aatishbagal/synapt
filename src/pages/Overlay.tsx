@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Settings as SettingsIcon } from 'lucide-react';
+import { Keyboard, Settings as SettingsIcon } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { PairingDialog } from '../components/PairingDialog';
 import { SearchBar } from '../components/SearchBar';
@@ -20,6 +20,8 @@ import { useUpdateNotice } from '../hooks/useUpdateNotice';
 import { PathBreadcrumb } from '../components/PathBreadcrumb';
 import { PathResults } from '../components/PathResults';
 import { ClipList } from '../components/ClipList';
+import { ShortcutGuide } from '../components/ShortcutGuide';
+import { formatHotkey, isMacPlatform, shortcutGroups } from '../utils/shortcuts';
 import { useLatestAnswer } from '../hooks/useLatestAnswer';
 import {
   ClipPreview,
@@ -112,6 +114,9 @@ export const Overlay: React.FC = () => {
   // The latest release notes and the running version they are shown for.
   const [whatsNew, setWhatsNew] = useState<{ entry: WhatsNewEntry; version: string } | null>(null);
   const [setupPending, setSetupPending] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  // The global hotkey as the guide shows it, read from settings.
+  const [hotkeyLabel, setHotkeyLabel] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   // Only the newest search may set results, so a slow earlier query that
@@ -297,6 +302,31 @@ export const Overlay: React.FC = () => {
       unlisten.then(fn => fn());
     };
   }, []);
+
+  // Read on mount; the overlay remounts after Settings, so a changed hotkey shows.
+  useEffect(() => {
+    invoke<string | null>('get_setting', { key: 'hotkey' })
+      .then(v => setHotkeyLabel(v ? formatHotkey(v, isMacPlatform(navigator.userAgent)) : null))
+      .catch(() => undefined);
+  }, []);
+
+  // Two modals never stack: an incoming pairing request takes over from the guide.
+  useEffect(() => {
+    if (incomingPair) setGuideOpen(false);
+  }, [incomingPair]);
+
+  // The guide opens only when no other dialog is up: setup, What's New and
+  // pairing come first.
+  const openGuide = () => {
+    if (setupPending || whatsNew || incomingPair) return;
+    setExpandedResultPath(null);
+    setGuideOpen(true);
+  };
+
+  const closeGuide = () => {
+    setGuideOpen(false);
+    searchInputRef.current?.focus();
+  };
 
   // Settings is a separate route, so the overlay remounts after it and this
   // picks up a changed preference.
@@ -498,7 +528,13 @@ export const Overlay: React.FC = () => {
 
   // Tab completes, Backspace on an empty name goes up a folder, and a typed
   // separator accepts a folder the user arrowed to. Anything else edits text.
-  const handlePathKey = (key: string, caretAtEnd: boolean, shiftKey: boolean): boolean => {
+  const handleModeKey = (key: string, caretAtEnd: boolean, shiftKey: boolean): boolean => {
+    // "?" is the typed character, so it works on any keyboard layout. With
+    // text in the input it types normally.
+    if (key === '?' && inputValue === '' && !confirmingTransfer && sendToDevicesPath === null) {
+      openGuide();
+      return true;
+    }
     if (!isPathMode) return false;
     let next: string | null = null;
     if (key === 'Tab' && !shiftKey) {
@@ -752,6 +788,16 @@ export const Overlay: React.FC = () => {
         <div className="flex items-center gap-1">
           <button
             type="button"
+            onClick={openGuide}
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            aria-haspopup="dialog"
+            className="icon-button"
+          >
+            <Keyboard size={14} />
+          </button>
+          <button
+            type="button"
             onClick={() => nav('/settings')}
             title="Settings"
             aria-label="Settings"
@@ -788,7 +834,7 @@ export const Overlay: React.FC = () => {
             if (expandedResultPath) executeExpandedAction(expandedResultPath, expandedActionIndex);
           }}
           onExpandCollapse={() => setExpandedResultPath(null)}
-          onModeKey={handlePathKey}
+          onModeKey={handleModeKey}
         />
         {showDevicePicker && (
           <DevicePicker
@@ -989,6 +1035,12 @@ export const Overlay: React.FC = () => {
           }}
         />
       )}
+
+      <AnimatePresence>
+        {guideOpen && (
+          <ShortcutGuide key="shortcut-guide" groups={shortcutGroups(hotkeyLabel)} onClose={closeGuide} />
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {whatsNew && (
