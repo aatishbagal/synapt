@@ -30,11 +30,35 @@ pub enum SearchServerError {
 /// Encrypted search protocol messages exchanged after the session handshake.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+///
+/// New request types are additive: a peer running an older Synapt fails to parse
+/// them and closes the connection without replying, which the requester reports
+/// as "needs a newer Synapt".
 pub enum SearchMsg {
     SearchRequest { query: String, max_results: usize },
     SearchResults { results: Vec<SearchResult> },
     LaunchRequest { source_path: String },
     LaunchResult { success: bool, error: Option<String> },
+    /// Ask for recent (or matching) clips from the peer's SynaptClip (0.7.0).
+    ClipsRequest {
+        limit: usize,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// The peer's clips, capped by the core limits.
+    ClipsSnapshot { snapshot: synapt_core::ClipSnapshot },
+    /// The peer has not shared its clipboard with the requester.
+    ClipsDenied { reason: String },
+    /// Sharing is allowed but the peer's SynaptClip could not answer.
+    ClipsUnavailable { reason: String },
+    /// Ask whether an exact path exists in the peer's shared folders (0.7.0).
+    PathCheckRequest { input: String },
+    /// The answer; outside the shared folders always reads as not found.
+    PathCheckResult {
+        found: bool,
+        #[serde(default)]
+        entry: Option<crate::network::clip_share::RemotePathInfo>,
+    },
 }
 
 /// Run the remote search server, serving trusted peers on the search port.
@@ -52,27 +76,44 @@ pub async fn start_search_server(
         let db = Arc::clone(&db);
         let engine = Arc::clone(&search_engine);
         tokio::spawn(async move {
-            if let Err(e) = handle_search_conn(stream, identity, db, engine).await {
+            let base = crate::ipc::clip_client::SYNAPTCLIP_BASE;
+            if let Err(e) = serve_session(stream, identity, db, Some(engine), base).await {
                 tracing::warn!("search server error from {}: {}", addr, e);
             }
         });
     }
 }
 
-async fn handle_search_conn(
+/// Serve one session: handshake, one request, one answer. `engine` is None
+/// only in tests that exercise the other request types; `clip_base` is the
+/// local SynaptClip API used for clipboard requests.
+pub(crate) async fn serve_session(
     mut stream: TcpStream,
     identity: Arc<LocalIdentity>,
     db: Arc<Db>,
-    engine: Arc<SearchEngine>,
+    engine: Option<Arc<SearchEngine>>,
+    clip_base: &str,
 ) -> Result<(), SearchServerError> {
     // The session handshake only completes for trusted peers, so reaching this
     // point already satisfies the "requesting device must be trusted" check.
-    let (key, _peer_id) = session_handshake_server(&mut stream, &identity, &db).await?;
+    let (key, peer_id) = session_handshake_server(&mut stream, &identity, &db).await?;
 
     let msg = serde_json::from_slice::<SearchMsg>(&read_enc(&mut stream, &key).await?)?;
     match msg {
+        SearchMsg::ClipsRequest { limit, query } => {
+            let response =
+                crate::network::clip_share::respond_clips(&db, &peer_id, limit, query, clip_base).await;
+            write_enc(&mut stream, &key, &serde_json::to_vec(&response)?).await?;
+        }
+        SearchMsg::PathCheckRequest { input } => {
+            let response = crate::network::clip_share::respond_path_check(&db, &peer_id, input).await;
+            write_enc(&mut stream, &key, &serde_json::to_vec(&response)?).await?;
+        }
         SearchMsg::SearchRequest { query, max_results } => {
-            let results = engine.search(&query, max_results).await?;
+            let results = match &engine {
+                Some(engine) => engine.search(&query, max_results).await?,
+                None => Vec::new(),
+            };
             let shared_dirs = db.get_shared_dirs().await?;
             let filtered: Vec<SearchResult> = results
                 .into_iter()
@@ -151,7 +192,7 @@ async fn resolve_launch_exec(db: &Db, source_path: &str) -> Result<String, Strin
 /// indexed locally for the requested application.
 async fn handle_launch_request(db: &Db, source_path: &str) -> Result<(), String> {
     let exec = resolve_launch_exec(db, source_path).await?;
-    crate::commands::launch_app(exec).await
+    crate::commands::spawn_app(exec).await
 }
 
 #[cfg(test)]

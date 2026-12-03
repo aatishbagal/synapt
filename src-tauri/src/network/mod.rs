@@ -5,6 +5,7 @@ pub mod queue;
 pub mod peer;
 pub mod manual_pair;
 pub mod search_server;
+pub mod clip_share;
 
 use rand::rngs::OsRng;
 use rand::RngCore;

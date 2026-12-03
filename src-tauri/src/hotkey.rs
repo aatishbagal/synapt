@@ -70,6 +70,7 @@ fn activate(app: &AppHandle, token: Option<String>, timestamp: u32) {
             }
             #[cfg(not(target_os = "linux"))]
             let _ = (token, timestamp);
+            crate::window_placement::position_before_show(&window);
             let _ = window.show();
             let _ = window.set_focus();
         }

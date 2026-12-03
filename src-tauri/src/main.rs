@@ -13,6 +13,7 @@ mod share;
 mod notify;
 mod updates;
 mod ipc;
+mod window_placement;
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -112,6 +113,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .flatten()
         .unwrap_or_else(|| hotkey::DEFAULT_HOTKEY.to_string());
+
+    window_placement::set_cached_mode(window_placement::parse_screen_mode(
+        db.get_setting(window_placement::WINDOW_SCREEN_KEY).await.ok().flatten().as_deref(),
+    ));
 
     // The background network servers hold an immutable Arc<LocalIdentity>; the
     // commands layer holds a separate lockable copy whose device name can change.
@@ -414,6 +419,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_crash_log_path,
             commands::is_first_launch,
             commands::show_main_window,
+            commands::get_window_placement_support,
+            commands::list_path_entries,
+            commands::clear_usage_history,
+            commands::search_local_clips,
+            commands::copy_local_clip,
+            commands::get_clipboard_sharing,
+            commands::set_clipboard_share_all,
+            commands::set_clipboard_grant,
+            commands::search_peer_clips,
+            commands::check_remote_path,
             commands::check_crash_log,
             commands::dismiss_crash_log,
             commands::open_crash_report_email,

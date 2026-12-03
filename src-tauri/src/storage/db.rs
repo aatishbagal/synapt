@@ -171,11 +171,54 @@ impl Db {
 
     /// Remove a trusted peer by device_id.
     pub async fn remove_trusted_peer(&self, device_id: &str) -> Result<(), DbError> {
+        // The clipboard grant goes with the trust, in one transaction, so a
+        // device paired again later starts without access.
+        let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM trusted_peers WHERE device_id = ?")
             .bind(device_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM clipboard_grants WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether a device was granted access to this device's clipboard history.
+    pub async fn has_clipboard_grant(&self, device_id: &str) -> Result<bool, DbError> {
+        let found = sqlx::query_scalar::<_, i64>("SELECT 1 FROM clipboard_grants WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.is_some())
+    }
+
+    /// Grant or remove clipboard access for one device.
+    pub async fn set_clipboard_grant(&self, device_id: &str, granted: bool, now: i64) -> Result<(), DbError> {
+        if granted {
+            sqlx::query("INSERT OR IGNORE INTO clipboard_grants (device_id, granted_at) VALUES (?, ?)")
+                .bind(device_id)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM clipboard_grants WHERE device_id = ?")
+                .bind(device_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Every clipboard grant as (device_id, granted_at).
+    pub async fn get_clipboard_grants(&self) -> Result<Vec<(String, i64)>, DbError> {
+        Ok(sqlx::query_as::<_, (String, i64)>(
+            "SELECT device_id, granted_at FROM clipboard_grants ORDER BY device_id",
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Load the local device identity row.
@@ -550,6 +593,45 @@ impl Db {
         Ok(rows)
     }
 
+    /// Indexed folders whose name equals `name` in its typed, lower, upper or
+    /// capitalised form. Each form is an exact lookup on the name index, so this
+    /// stays fast on large indexes without a case-insensitive index.
+    pub async fn dirs_named(&self, name: &str, limit: i64) -> Result<Vec<String>, DbError> {
+        let lower = name.to_lowercase();
+        let upper = name.to_uppercase();
+        let mut chars = lower.chars();
+        let capitalised: String = match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        };
+        let paths = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM files WHERE type = 'dir' AND name IN (?, ?, ?, ?) \
+             ORDER BY length(path) ASC, path ASC LIMIT ?",
+        )
+        .bind(name)
+        .bind(&lower)
+        .bind(&upper)
+        .bind(&capitalised)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        if !paths.is_empty() {
+            return Ok(paths);
+        }
+        // Mixed case such as "MyDocs" typed as "mydocs": fall back to LIKE, which
+        // ignores ASCII case but cannot use the index. Only runs on a miss.
+        let escaped = name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let mut paths = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM files WHERE type = 'dir' AND name LIKE ? ESCAPE '\\' LIMIT ?",
+        )
+        .bind(escaped)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        paths.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+        Ok(paths)
+    }
+
     /// Insert or replace a discovered application, keyed on its unique source path.
     #[cfg(test)]
     pub async fn upsert_app(&self, row: &AppRow) -> Result<(), DbError> {
@@ -677,6 +759,66 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|r| r.0))
+    }
+
+    /// Record one open of a file or app: a single upsert per user action.
+    pub async fn record_usage(&self, kind: &str, key: &str, now: i64) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO usage_stats (kind, key, open_count, last_opened) VALUES (?, ?, 1, ?) \
+             ON CONFLICT(kind, key) DO UPDATE SET \
+               open_count = open_count + 1, last_opened = excluded.last_opened",
+        )
+        .bind(kind)
+        .bind(key)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Usage rows for a set of keys, in one query. Returns (kind, key, open_count, last_opened).
+    pub async fn usage_for_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<(String, String, i64, i64)>, DbError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; keys.len()].join(", ");
+        let sql = format!(
+            "SELECT kind, key, open_count, last_opened FROM usage_stats WHERE key IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, String, i64, i64)>(&sql);
+        for key in keys {
+            query = query.bind(key);
+        }
+        Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    /// Delete all usage history. Returns how many rows were removed.
+    pub async fn clear_usage(&self) -> Result<u64, DbError> {
+        let done = sqlx::query("DELETE FROM usage_stats").execute(&self.pool).await?;
+        Ok(done.rows_affected())
+    }
+
+    /// The source path of the indexed app with this exec string, if any.
+    pub async fn app_source_path_by_exec(&self, exec: &str) -> Result<Option<String>, DbError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT source_path FROM applications WHERE exec = ? LIMIT 1")
+                .bind(exec)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// Open a database file at an explicit path with migrations applied, for
+    /// tests against a copy of a real database only.
+    #[cfg(test)]
+    pub async fn open_at(path: &std::path::Path) -> Result<Self, DbError> {
+        let url = format!("sqlite://{}?mode=rw", path.display());
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&url).await?;
+        sqlx::migrate!().run(&pool).await?;
+        Ok(Self { pool })
     }
 
     /// Open an in-memory database with migrations applied, for tests only.
@@ -821,5 +963,180 @@ mod tests {
         assert_eq!(folder_prefix("/"), "/");
         assert_eq!(folder_prefix("C:\\"), "C:\\");
         assert_eq!(folder_prefix("/a/b"), format!("/a/b{}", std::path::MAIN_SEPARATOR));
+    }
+
+    #[tokio::test]
+    async fn usage_upsert_counts_and_keeps_latest_time() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.record_usage("file", "/a/report.pdf", 100).await.unwrap();
+        db.record_usage("file", "/a/report.pdf", 250).await.unwrap();
+        db.record_usage("app", "/Applications/Notes.app", 300).await.unwrap();
+        let mut rows = db
+            .usage_for_keys(&["/a/report.pdf".into(), "/Applications/Notes.app".into(), "/none".into()])
+            .await
+            .unwrap();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("app".into(), "/Applications/Notes.app".into(), 1, 300),
+                ("file".into(), "/a/report.pdf".into(), 2, 250),
+            ]
+        );
+        assert!(db.usage_for_keys(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_kind_is_constrained() {
+        let db = Db::open_in_memory().await.unwrap();
+        assert!(db.record_usage("dir", "/x", 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn clear_usage_empties_the_table() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.record_usage("file", "/a", 1).await.unwrap();
+        db.record_usage("file", "/b", 1).await.unwrap();
+        assert_eq!(db.clear_usage().await.unwrap(), 2);
+        assert!(db.usage_for_keys(&["/a".into(), "/b".into()]).await.unwrap().is_empty());
+        assert_eq!(db.clear_usage().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn app_source_path_is_found_by_exec() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_app(&AppRow {
+            id: 0,
+            name: "Notes".into(),
+            exec: "/Applications/Notes.app".into(),
+            icon_path: None,
+            platform: "macos".into(),
+            source_path: "/Applications/Notes.app".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.app_source_path_by_exec("/Applications/Notes.app").await.unwrap().as_deref(),
+            Some("/Applications/Notes.app")
+        );
+        assert_eq!(db.app_source_path_by_exec("/nope").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn dirs_named_matches_case_variants_and_mixed_case() {
+        let db = Db::open_in_memory().await.unwrap();
+        let mut rows: Vec<FileRow> = ["/w/Docs", "/h/docs", "/deep/x/MyDocs"]
+            .iter()
+            .map(|p| file_row(p, 1))
+            .collect();
+        for r in &mut rows {
+            r.file_type = "dir".into();
+        }
+        db.upsert_files(&rows).await.unwrap();
+        let mut found = db.dirs_named("docs", 10).await.unwrap();
+        found.sort();
+        assert_eq!(found, vec!["/h/docs".to_string(), "/w/Docs".to_string()]);
+        assert_eq!(db.dirs_named("mydocs", 10).await.unwrap(), vec!["/deep/x/MyDocs".to_string()]);
+        assert!(db.dirs_named("my_ocs", 10).await.unwrap().is_empty());
+    }
+
+    /// Runs every migration against a copy of a real database. Point
+    /// SYNAPT_TEST_DB_COPY at a throwaway copy (never the live file) and run
+    /// with `cargo test -- --ignored migrations_apply_to_a_real_copy`.
+    #[tokio::test]
+    #[ignore]
+    async fn migrations_apply_to_a_real_copy() {
+        let Ok(path) = std::env::var("SYNAPT_TEST_DB_COPY") else {
+            panic!("set SYNAPT_TEST_DB_COPY to a copy of synapt.db");
+        };
+        let live = dirs::data_dir().map(|d| d.join("synapt").join("synapt.db"));
+        assert_ne!(Some(std::path::PathBuf::from(&path)), live, "refusing to touch the live database");
+        let db = Db::open_at(std::path::Path::new(&path)).await.unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        println!("tables after migration: {tables:?}");
+        assert!(tables.contains(&"usage_stats".to_string()));
+        assert!(tables.contains(&"clipboard_grants".to_string()));
+        let files: i64 = sqlx::query_scalar("SELECT count(*) FROM files").fetch_one(&db.pool).await.unwrap();
+        assert!(files > 0, "the copy should keep its indexed files");
+        db.record_usage("file", "/tmp/x", 1).await.unwrap();
+        assert_eq!(db.clear_usage().await.unwrap(), 1);
+    }
+
+    /// Measures what blended ranking adds to a search on a real-sized index:
+    /// one usage lookup for a full result set plus the reorder. Run like
+    /// `migrations_apply_to_a_real_copy`, against a throwaway copy.
+    #[tokio::test]
+    #[ignore]
+    async fn blended_overhead_on_a_real_copy() {
+        use crate::search::engine::{ResultSource, ResultType, SearchResult};
+        use crate::search::frecency::{self, Usage, UsageKind};
+        let Ok(path) = std::env::var("SYNAPT_TEST_DB_COPY") else {
+            panic!("set SYNAPT_TEST_DB_COPY to a copy of synapt.db");
+        };
+        let db = Db::open_at(std::path::Path::new(&path)).await.unwrap();
+        let paths: Vec<String> =
+            sqlx::query_scalar("SELECT path FROM files ORDER BY id LIMIT 2000").fetch_all(&db.pool).await.unwrap();
+        // A realistic history: 2,000 opened items, a few hundred in any result set.
+        for (i, p) in paths.iter().enumerate() {
+            db.record_usage("file", p, 1_800_000_000 - (i as i64) * 3_600).await.unwrap();
+        }
+        let results: Vec<SearchResult> = paths
+            .iter()
+            .step_by(28)
+            .take(70)
+            .map(|p| SearchResult {
+                name: p.rsplit('/').next().unwrap_or(p).to_string(),
+                path: p.clone(),
+                exec: None,
+                result_type: ResultType::File,
+                source: ResultSource::LocalFile,
+                score: 1.0,
+                icon_path: None,
+            })
+            .collect();
+        let runs = 200;
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            let keys: Vec<String> = results.iter().map(|r| r.path.clone()).collect();
+            let rows = db.usage_for_keys(&keys).await.unwrap();
+            let usage: std::collections::HashMap<(UsageKind, String), Usage> = rows
+                .into_iter()
+                .filter_map(|(k, key, c, l)| {
+                    UsageKind::parse(&k).map(|k| ((k, key), Usage { open_count: c, last_opened: l }))
+                })
+                .collect();
+            let out = frecency::blend(results.clone(), &usage, 1_800_000_000);
+            assert_eq!(out.len(), results.len());
+        }
+        let per = started.elapsed() / runs;
+        println!("blended overhead per search (70 results, 2000 usage rows): {per:?}");
+        db.clear_usage().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_grants_set_list_and_remove() {
+        let db = Db::open_in_memory().await.unwrap();
+        assert!(!db.has_clipboard_grant("dev-1").await.unwrap());
+        db.set_clipboard_grant("dev-1", true, 10).await.unwrap();
+        db.set_clipboard_grant("dev-1", true, 20).await.unwrap();
+        assert!(db.has_clipboard_grant("dev-1").await.unwrap());
+        assert_eq!(db.get_clipboard_grants().await.unwrap(), vec![("dev-1".to_string(), 10)]);
+        db.set_clipboard_grant("dev-1", false, 30).await.unwrap();
+        assert!(!db.has_clipboard_grant("dev-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn removing_a_trusted_peer_removes_its_grant_only() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.set_clipboard_grant("dev-1", true, 1).await.unwrap();
+        db.set_clipboard_grant("dev-2", true, 1).await.unwrap();
+        db.remove_trusted_peer("dev-1").await.unwrap();
+        assert!(!db.has_clipboard_grant("dev-1").await.unwrap());
+        assert!(db.has_clipboard_grant("dev-2").await.unwrap());
     }
 }

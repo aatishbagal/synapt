@@ -45,6 +45,7 @@ pub async fn start(state: IpcState) {
         .route("/v1/health", get(health_handler))
         .route("/v1/peers", get(peers_handler))
         .route("/v1/clips/send", post(clips_send_handler))
+        .route("/v1/peers/:peer_id/clips", get(peer_clips_handler))
         .layer(axum::middleware::from_fn(require_loopback))
         .with_state(state);
 
@@ -90,6 +91,60 @@ pub async fn require_loopback(
         return Err(status);
     }
     Ok(next.run(req).await)
+}
+
+/// Map a failed peer clipboard request to the contract's status and error code.
+fn peer_clips_error(
+    kind: crate::network::clip_share::PeerRequestError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::network::clip_share::PeerRequestError as E;
+    let (status, code) = match kind {
+        E::PeerNotFound => (StatusCode::NOT_FOUND, "peer_not_found"),
+        E::NotShared => (StatusCode::FORBIDDEN, "not_shared"),
+        E::ClipboardUnavailable => (StatusCode::BAD_GATEWAY, "peer_clipboard_unavailable"),
+        E::Unsupported => (StatusCode::BAD_GATEWAY, "peer_unsupported"),
+        E::Timeout => (StatusCode::GATEWAY_TIMEOUT, "peer_timeout"),
+        E::Other => (StatusCode::BAD_GATEWAY, "peer_request_failed"),
+    };
+    api_error(status, code, kind.message())
+}
+
+/// Parse the optional `limit` and `query` parameters. A missing or invalid
+/// limit means the default; the core caps apply either way.
+fn peer_clips_params(params: &std::collections::HashMap<String, String>) -> (Option<usize>, Option<String>) {
+    let limit = params.get("limit").and_then(|v| v.trim().parse::<usize>().ok());
+    let query = params.get("query").map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
+    (limit, query)
+}
+
+/// GET /v1/peers/{peer_id}/clips: fetch a trusted, online peer's shared clips.
+async fn peer_clips_handler(
+    State(state): State<IpcState>,
+    axum::extract::Path(peer_id): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::network::clip_share;
+    let (limit, query) = peer_clips_params(&params);
+    let target = match clip_share::resolve_peer(&state.db, &state.peer_map, &peer_id).await {
+        Ok(target) => target,
+        Err(kind) => return peer_clips_error(kind),
+    };
+    match clip_share::request_clips(target.addr, &state.identity, &target.pubkey_b64, limit, query).await {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "api_version": "1",
+                "device":      { "id": target.device_id, "name": target.device_name },
+                "fetched_at":  snapshot.fetched_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "clips":       snapshot.clips,
+                "truncated":   snapshot.truncated,
+            })),
+        ),
+        Err(kind) => {
+            tracing::info!("ipc: clipboard request to {} failed: {:?}", target.device_name, kind);
+            peer_clips_error(kind)
+        }
+    }
 }
 
 async fn health_handler() -> Json<HealthResponse> {
@@ -557,5 +612,36 @@ mod tests {
         assert_eq!(v["api_version"], "1");
         assert_eq!(v["error"], "peer_not_found");
         assert_eq!(v["message"], "nope");
+    }
+
+    #[test]
+    fn peer_clip_errors_follow_the_contract() {
+        use crate::network::clip_share::PeerRequestError as E;
+        let cases = [
+            (E::PeerNotFound, 404, "peer_not_found"),
+            (E::NotShared, 403, "not_shared"),
+            (E::ClipboardUnavailable, 502, "peer_clipboard_unavailable"),
+            (E::Unsupported, 502, "peer_unsupported"),
+            (E::Timeout, 504, "peer_timeout"),
+        ];
+        for (kind, status, code) in cases {
+            let (s, Json(v)) = peer_clips_error(kind);
+            assert_eq!(s.as_u16(), status);
+            assert_eq!(v["api_version"], "1");
+            assert_eq!(v["error"], code);
+            assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+    }
+
+    #[test]
+    fn peer_clip_params_are_lenient() {
+        let mut p = std::collections::HashMap::new();
+        assert_eq!(peer_clips_params(&p), (None, None));
+        p.insert("limit".to_string(), "abc".to_string());
+        p.insert("query".to_string(), "  ".to_string());
+        assert_eq!(peer_clips_params(&p), (None, None));
+        p.insert("limit".to_string(), "7".to_string());
+        p.insert("query".to_string(), " git ".to_string());
+        assert_eq!(peer_clips_params(&p), (Some(7), Some("git".to_string())));
     }
 }

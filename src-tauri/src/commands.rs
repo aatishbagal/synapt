@@ -273,7 +273,29 @@ pub async fn set_setting(
     value: String,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
-    state.db.set_setting(&key, &value).await.map_err(|e| e.to_string())
+    use crate::window_placement as placement;
+    if key == placement::WINDOW_SCREEN_KEY && !placement::is_valid_screen_value(&value) {
+        return Err(format!("window_screen must be cursor or primary, not {value:?}"));
+    }
+    if key == crate::network::clip_share::SHARE_ALL_KEY && value != "true" && value != "false" {
+        return Err(format!("clipboard_share_all must be true or false, not {value:?}"));
+    }
+    if key == crate::search::frecency::RANKING_MODE_KEY
+        && !crate::search::frecency::is_valid_ranking_value(&value)
+    {
+        return Err(format!("ranking_mode must be relevance or blended, not {value:?}"));
+    }
+    state.db.set_setting(&key, &value).await.map_err(|e| e.to_string())?;
+    if key == placement::WINDOW_SCREEN_KEY {
+        placement::set_cached_mode(placement::parse_screen_mode(Some(&value)));
+    }
+    Ok(())
+}
+
+/// Whether the overlay can open on the screen with the cursor in this session.
+#[tauri::command]
+pub fn get_window_placement_support() -> crate::window_placement::PlacementSupport {
+    crate::window_placement::current_support()
 }
 
 /// Get every setting as a key/value map (loaded once by the Settings page).
@@ -729,9 +751,22 @@ pub async fn dirs_indexed(state: tauri::State<'_, crate::AppState>) -> Result<bo
     state.db.count_dirs().await.map(|c| c > 0).map_err(|e| e.to_string())
 }
 
-/// Open a file or folder path with the platform's default handler.
+/// Record one use of a local file or app for blended ranking. A failure is
+/// logged and never fails the user's action.
+async fn note_usage(state: &crate::AppState, kind: crate::search::frecency::UsageKind, key: &str) {
+    let now = chrono::Utc::now().timestamp();
+    if let Err(e) = state.db.record_usage(kind.as_str(), key, now).await {
+        tracing::warn!("usage: could not record an open: {e}");
+    }
+}
+
+/// Open a file or folder path with the platform's default handler and record
+/// the open for blended ranking.
 #[tauri::command]
-pub async fn open_file_path(path: String) -> Result<(), String> {
+pub async fn open_file_path(
+    path: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
     use std::process::Command;
     #[cfg(target_os = "linux")]
     Command::new("xdg-open").arg(&path).spawn().map_err(|e| e.to_string())?;
@@ -739,12 +774,35 @@ pub async fn open_file_path(path: String) -> Result<(), String> {
     Command::new("explorer").arg(&path).spawn().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     Command::new("open").arg(&path).spawn().map_err(|e| e.to_string())?;
+    note_usage(&state, crate::search::frecency::UsageKind::File, &path).await;
+    Ok(())
+}
+
+/// Launch an installed application from the overlay and record the launch for
+/// blended ranking. `source_path` identifies the app; when the UI does not pass
+/// it, it is looked up from the exec string.
+#[tauri::command]
+pub async fn launch_app(
+    exec: String,
+    source_path: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
+    spawn_app(exec.clone()).await?;
+    let key = match source_path {
+        Some(path) => Some(path),
+        None => state.db.app_source_path_by_exec(&exec).await.ok().flatten(),
+    };
+    match key {
+        Some(key) => note_usage(&state, crate::search::frecency::UsageKind::App, &key).await,
+        None => tracing::debug!("usage: launched app is not in the index, not recorded"),
+    }
     Ok(())
 }
 
 /// Launch an installed application by its platform-specific exec string/path.
-#[tauri::command]
-pub async fn launch_app(exec: String) -> Result<(), String> {
+/// Shared by the overlay and by launch requests from trusted peers; it records
+/// nothing, so a peer's request never shapes this device's ranking.
+pub async fn spawn_app(exec: String) -> Result<(), String> {
     use std::process::Command;
     #[cfg(target_os = "linux")]
     {
@@ -874,7 +932,7 @@ pub async fn search_local(
     query: String,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<crate::search::engine::SearchResult>, String> {
-    use crate::search::engine;
+    use crate::search::{engine, frecency};
 
     let max_results = state
         .db
@@ -898,7 +956,330 @@ pub async fn search_local(
         .search(&query, engine::search_fetch_limit(max_results))
         .await
         .map_err(|e| e.to_string())?;
+    // Blending runs after the engine's cache, so new opens apply immediately.
+    let mode = frecency::parse_ranking_mode(
+        state
+            .db
+            .get_setting(frecency::RANKING_MODE_KEY)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_deref(),
+    );
+    let results = match mode {
+        frecency::RankingMode::Relevance => results,
+        frecency::RankingMode::Blended => blend_with_usage(&state, results).await,
+    };
     Ok(engine::apply_app_visibility(results, show_apps, max_results))
+}
+
+/// Reorder results by usage, fetching usage for the whole result set in one
+/// query. Falls back to the engine's order if the lookup fails.
+async fn blend_with_usage(
+    state: &crate::AppState,
+    results: Vec<crate::search::engine::SearchResult>,
+) -> Vec<crate::search::engine::SearchResult> {
+    use crate::search::frecency::{self, Usage, UsageKind};
+    let keys: Vec<String> = results.iter().map(|r| frecency::key_of(r).1).collect();
+    let rows = match state.db.usage_for_keys(&keys).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("usage: lookup failed, using relevance order: {e}");
+            return results;
+        }
+    };
+    let usage: std::collections::HashMap<(UsageKind, String), Usage> = rows
+        .into_iter()
+        .filter_map(|(kind, key, open_count, last_opened)| {
+            UsageKind::parse(&kind).map(|k| ((k, key), Usage { open_count, last_opened }))
+        })
+        .collect();
+    frecency::blend(results, &usage, chrono::Utc::now().timestamp())
+}
+
+/// Delete all usage history used by blended ranking.
+#[tauri::command]
+pub async fn clear_usage_history(state: tauri::State<'_, crate::AppState>) -> Result<u64, String> {
+    let removed = state.db.clear_usage().await.map_err(|e| e.to_string())?;
+    tracing::info!("usage: cleared {removed} rows");
+    Ok(removed)
+}
+
+/// Read a boolean setting stored as "true"/"false".
+async fn bool_setting(state: &crate::AppState, key: &str) -> Result<bool, String> {
+    Ok(state.db.get_setting(key).await.map_err(|e| e.to_string())?.as_deref() == Some("true"))
+}
+
+/// The user's `max_results` setting (default 50).
+async fn max_results_setting(state: &crate::AppState) -> Result<usize, String> {
+    Ok(state
+        .db
+        .get_setting("max_results")
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50))
+}
+
+/// Indexed folders named like the first typed segment, best candidates first.
+async fn path_alias_candidates(
+    state: &crate::AppState,
+    name: &str,
+) -> Result<Vec<crate::search::path_list::AliasCandidate>, String> {
+    use crate::search::path_list::{order_candidates, AliasCandidate, ALIAS_CANDIDATE_LIMIT};
+    let wanted = name.to_lowercase();
+    let roots: Vec<String> = state
+        .db
+        .get_indexed_dirs()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase() == wanted)
+        })
+        .collect();
+    let named = state
+        .db
+        .dirs_named(name, ALIAS_CANDIDATE_LIMIT as i64)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates: Vec<AliasCandidate> = roots
+        .into_iter()
+        .map(|p| (p, true))
+        .chain(named.into_iter().map(|p| (p, false)))
+        .filter(|(p, _)| seen.insert(p.clone()))
+        .map(|(p, is_root)| AliasCandidate { path: std::path::PathBuf::from(p), is_root })
+        .collect();
+    // Folders the user opens often rank first among same-named candidates.
+    let keys: Vec<String> = candidates.iter().map(|c| c.path.to_string_lossy().to_string()).collect();
+    let now = chrono::Utc::now().timestamp();
+    let usage: std::collections::HashMap<String, f64> = state
+        .db
+        .usage_for_keys(&keys)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(kind, ..)| kind == "file")
+        .map(|(_, key, open_count, last_opened)| {
+            let usage = crate::search::frecency::Usage { open_count, last_opened };
+            (key, crate::search::frecency::usage_score(&usage, now))
+        })
+        .collect();
+    order_candidates(&mut candidates, &usage);
+    Ok(candidates)
+}
+
+/// List a folder for terminal-style path search. `input` is the typed path
+/// (absolute, `~`, a Windows drive, or quoted for an exact lookup); `limit`
+/// is capped by the max_results setting. Local only: never exposed to peers.
+#[tauri::command]
+pub async fn list_path_entries(
+    input: String,
+    limit: Option<usize>,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<crate::search::path_list::PathListing, String> {
+    use crate::search::path_list::{self, ListContext, Plan};
+
+    let max_results = max_results_setting(&state).await?;
+    let limit = limit.unwrap_or(max_results).min(max_results).max(1);
+    let include_hidden = bool_setting(&state, "include_hidden").await?;
+    let ctx = ListContext::for_platform(include_hidden, limit);
+
+    // Quoted input is an exact lookup and never consults the index.
+    let quoted = path_list::unquote(&input, ctx.style)
+        .is_some_and(|inner| path_list::looks_like_path(&inner, ctx.style));
+    let parsed = if quoted { None } else { path_list::parse_path(&input, ctx.style) };
+
+    let needs_alias = match parsed {
+        Some(parsed) => {
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || path_list::plan(&parsed, &ctx))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        None => Plan::Ready,
+    };
+    let aliases = match needs_alias {
+        Plan::NeedsAlias(name) => Some(path_alias_candidates(&state, &name).await?),
+        Plan::Ready => None,
+    };
+
+    tokio::task::spawn_blocking(move || path_list::list(&input, &ctx, aliases))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Search this device's SynaptClip history for the overlay's `clip:` prefix.
+/// Returns single-line previews only, to keep the payload small.
+#[tauri::command]
+pub async fn search_local_clips(
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<crate::ipc::clip_client::ClipPreviewList, crate::ipc::clip_client::ClipAccessError> {
+    use crate::ipc::clip_client::{fetch_clips, to_previews, LOCAL_TIMEOUT, SYNAPTCLIP_BASE};
+    let snapshot = fetch_clips(SYNAPTCLIP_BASE, limit, query.as_deref(), LOCAL_TIMEOUT).await?;
+    Ok(to_previews(snapshot))
+}
+
+/// Ask this device's SynaptClip to put one of its clips on the clipboard.
+#[tauri::command]
+pub async fn copy_local_clip(id: i64) -> Result<(), crate::ipc::clip_client::ClipAccessError> {
+    use crate::ipc::clip_client::{copy_clip, LOCAL_TIMEOUT, SYNAPTCLIP_BASE};
+    copy_clip(SYNAPTCLIP_BASE, id, LOCAL_TIMEOUT).await
+}
+
+/// One trusted device and whether it may read this device's clipboard.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClipboardDeviceGrant {
+    pub device_id:   String,
+    pub device_name: String,
+    pub granted:     bool,
+    pub granted_at:  Option<i64>,
+}
+
+/// Clipboard sharing state for the Settings page.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClipboardSharing {
+    /// Every trusted device may read the clipboard.
+    pub share_all: bool,
+    /// Every trusted device with its own grant.
+    pub devices:   Vec<ClipboardDeviceGrant>,
+}
+
+/// Read who may fetch this device's clipboard history.
+#[tauri::command]
+pub async fn get_clipboard_sharing(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<ClipboardSharing, String> {
+    let share_all = crate::network::clip_share::share_all_enabled(&state.db).await;
+    let grants: std::collections::HashMap<String, i64> =
+        state.db.get_clipboard_grants().await.map_err(|e| e.to_string())?.into_iter().collect();
+    let devices = state
+        .db
+        .get_trusted_peers()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|p| ClipboardDeviceGrant {
+            granted: grants.contains_key(&p.device_id),
+            granted_at: grants.get(&p.device_id).copied(),
+            device_id: p.device_id,
+            device_name: p.device_name,
+        })
+        .collect();
+    Ok(ClipboardSharing { share_all, devices })
+}
+
+/// Share this device's clipboard with every trusted device, or stop. Turning it
+/// on does not create per-device grants, so turning it off restores them as they were.
+#[tauri::command]
+pub async fn set_clipboard_share_all(
+    enabled: bool,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
+    let value = if enabled { "true" } else { "false" };
+    state
+        .db
+        .set_setting(crate::network::clip_share::SHARE_ALL_KEY, value)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Grant or remove one trusted device's access to this device's clipboard.
+#[tauri::command]
+pub async fn set_clipboard_grant(
+    device_id: String,
+    granted: bool,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
+    if granted {
+        let trusted = state.db.get_trusted_peers().await.map_err(|e| e.to_string())?;
+        if !trusted.iter().any(|p| p.device_id == device_id) {
+            return Err("That device is not paired".to_string());
+        }
+    }
+    let now = chrono::Utc::now().timestamp();
+    state.db.set_clipboard_grant(&device_id, granted, now).await.map_err(|e| e.to_string())
+}
+
+/// A failed request to a peer, typed for the UI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PeerRequestFailure {
+    pub kind:    crate::network::clip_share::PeerRequestError,
+    pub message: String,
+}
+
+impl From<crate::network::clip_share::PeerRequestError> for PeerRequestFailure {
+    fn from(kind: crate::network::clip_share::PeerRequestError) -> Self {
+        Self { kind, message: kind.message().to_string() }
+    }
+}
+
+/// A peer's clips as the overlay lists them.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PeerClipList {
+    pub device_id:   String,
+    pub device_name: String,
+    pub fetched_at:  chrono::DateTime<chrono::Utc>,
+    /// Previews only; the full text of a chosen clip is in `contents` at the same index.
+    pub clips:       Vec<crate::ipc::clip_client::ClipPreview>,
+    /// Full clip text, capped by the core limits, for copying a chosen clip.
+    pub contents:    Vec<String>,
+    pub truncated:   bool,
+}
+
+/// Fetch a trusted, online peer's clips (it must have shared its clipboard).
+#[tauri::command]
+pub async fn search_peer_clips(
+    device_id: String,
+    query: Option<String>,
+    limit: Option<usize>,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<PeerClipList, PeerRequestFailure> {
+    use crate::network::clip_share;
+    let target = clip_share::resolve_peer(&state.db, &state.peer_map, &device_id).await?;
+    let identity = state.identity.read().await.clone();
+    let snapshot =
+        clip_share::request_clips(target.addr, &identity, &target.pubkey_b64, limit, query).await?;
+    let contents = snapshot.clips.iter().map(|c| c.content.clone()).collect();
+    let fetched_at = snapshot.fetched_at;
+    let list = crate::ipc::clip_client::to_previews(snapshot);
+    Ok(PeerClipList {
+        device_id: target.device_id,
+        device_name: target.device_name,
+        fetched_at,
+        clips: list.clips,
+        contents,
+        truncated: list.truncated,
+    })
+}
+
+/// The answer to an exact path check on a peer.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RemotePathCheck {
+    /// The input as received, so the UI can drop stale answers.
+    pub input: String,
+    /// The path, when it exists in one of the peer's shared folders.
+    pub entry: Option<crate::network::clip_share::RemotePathInfo>,
+}
+
+/// Check whether an exact (usually quoted) path exists on a trusted peer,
+/// inside its shared folders. The peer applies its own path rules.
+#[tauri::command]
+pub async fn check_remote_path(
+    device_id: String,
+    input: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<RemotePathCheck, PeerRequestFailure> {
+    use crate::network::clip_share;
+    let target = clip_share::resolve_peer(&state.db, &state.peer_map, &device_id).await?;
+    let identity = state.identity.read().await.clone();
+    let entry = clip_share::request_path_check(target.addr, &identity, &target.pubkey_b64, &input).await?;
+    Ok(RemotePathCheck { input, entry })
 }
 
 /// Search a trusted peer's shared files over the encrypted session channel.
@@ -1326,6 +1707,7 @@ pub async fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
         .ok_or_else(|| "main window not found".to_string())?;
     crate::entrance::note_show();
     window.center().map_err(|e| e.to_string())?;
+    crate::window_placement::position_before_show(&window);
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
