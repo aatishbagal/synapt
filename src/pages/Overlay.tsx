@@ -19,8 +19,20 @@ import { UpdateNotice } from '../components/UpdateNotice';
 import { useUpdateNotice } from '../hooks/useUpdateNotice';
 import { PathBreadcrumb } from '../components/PathBreadcrumb';
 import { PathResults } from '../components/PathResults';
+import { ClipList } from '../components/ClipList';
 import { useLatestAnswer } from '../hooks/useLatestAnswer';
-import { Peer, SearchResult, TrustedPeer, DeviceOption, IpcStatus, PathEntry, PathListing } from '../types';
+import {
+  ClipPreview,
+  ClipPreviewList,
+  DeviceOption,
+  IpcStatus,
+  PathEntry,
+  PathListing,
+  Peer,
+  SearchResult,
+  TrustedPeer,
+} from '../types';
+import { clipCopyError, clipEmptyMessage, clipListError } from '../utils/clipFormat';
 import { useTheme } from '../hooks/useTheme';
 import { useEntranceOnShow } from '../hooks/useEntranceOnShow';
 import { OVERLAY_ENTER } from '../animations';
@@ -45,6 +57,14 @@ import {
 
 /** Debounce for path listings: short, since listing a folder is local and fast. */
 const PATH_DEBOUNCE_MS = 60;
+
+/** Recent clips for an empty filter, otherwise clips matching the filter. */
+function searchClips(query: string): Promise<ClipPreviewList> {
+  return invoke<ClipPreviewList>('search_local_clips', { query: query || null }).catch(e => {
+    console.error('Failed to read clipboard history:', e);
+    throw e;
+  });
+}
 
 function listPath(input: string): Promise<PathListing> {
   return invoke<PathListing>('list_path_entries', { input }).catch(e => {
@@ -207,6 +227,22 @@ export const Overlay: React.FC = () => {
   // Enter pressed before the current input's listing arrived.
   const pendingPathEnterRef = useRef(false);
 
+  // --- Clipboard history (clip:) ---
+  // Requested only once the colon is typed; the filter text is the key, so
+  // "clip:" and "clip: " share one answer.
+  const isClipMode = parsedInput.mode === 'clip';
+  const clipQuery = parsedInput.query;
+  const clipAnswer = useLatestAnswer<ClipPreviewList>(
+    isClipMode && !showDevicePicker ? clipQuery : null,
+    searchClips,
+    PATH_DEBOUNCE_MS,
+  );
+  const clipsCurrent = isClipMode && clipAnswer.dataKey === clipQuery && clipAnswer.error === null;
+  const shownClips = isClipMode && clipAnswer.error === null ? clipAnswer.data?.clips ?? [] : [];
+  const [clipIndex, setClipIndex] = useState(-1);
+  const [clipCopyFailure, setClipCopyFailure] = useState<string | null>(null);
+  const pendingClipEnterRef = useRef(false);
+
   // Reconcile the theme against the persisted setting on mount (the theme is
   // changed from Settings; the overlay only applies it).
   useEffect(() => {
@@ -277,7 +313,25 @@ export const Overlay: React.FC = () => {
     pendingEnterRef.current = false;
     setPathArrowMoved(false);
     pendingPathEnterRef.current = false;
+    pendingClipEnterRef.current = false;
+    setClipCopyFailure(null);
   }, [inputValue, selectedDevice]);
+
+  // New clips highlight the newest, so "clip:" then Enter copies it. This is
+  // part of clip mode, not the "Select first result" setting.
+  useEffect(() => {
+    if (!clipsCurrent) return;
+    const clips = clipAnswer.data?.clips ?? [];
+    const next = clips.length > 0 ? 0 : -1;
+    setClipIndex(next);
+    if (pendingClipEnterRef.current) {
+      pendingClipEnterRef.current = false;
+      const clip = clips[next];
+      if (clip) copyClip(clip);
+    }
+    // Runs only when an answer arrives for the current filter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipAnswer.data, clipsCurrent]);
 
   // A listing for the current input sets the path highlight, then runs a
   // queued Enter against it.
@@ -425,6 +479,18 @@ export const Overlay: React.FC = () => {
     }
   };
 
+  // Copy through SynaptClip, then hide like launching an app. A failure stays
+  // on screen with the reason.
+  const copyClip = (clip: ClipPreview) => {
+    setClipCopyFailure(null);
+    invoke('copy_local_clip', { id: clip.id })
+      .then(() => invoke('hide_window'))
+      .catch(e => {
+        console.error('Failed to copy a clip:', e);
+        setClipCopyFailure(clipCopyError(e));
+      });
+  };
+
   const navigatePath = (input: string) => {
     setInputValue(input);
     searchInputRef.current?.focus();
@@ -460,6 +526,10 @@ export const Overlay: React.FC = () => {
   };
 
   const handleArrowDown = () => {
+    if (isClipMode) {
+      setClipIndex(i => stepDown(i, shownClips.length));
+      return;
+    }
     if (isPathMode) {
       setPathArrowMoved(true);
       setPathIndex(stepDown(pathIndex, pathEntries.length));
@@ -469,7 +539,9 @@ export const Overlay: React.FC = () => {
   };
 
   const handleArrowUp = () => {
-    if (isPathMode) {
+    if (isClipMode) {
+      setClipIndex(i => stepUp(i));
+    } else if (isPathMode) {
       setPathArrowMoved(true);
       setPathIndex(stepUp(pathIndex));
     } else {
@@ -479,6 +551,15 @@ export const Overlay: React.FC = () => {
   };
 
   const handleEnter = () => {
+    if (isClipMode) {
+      if (!clipsCurrent) {
+        if (clipAnswer.error === null) pendingClipEnterRef.current = true;
+        return;
+      }
+      const clip = shownClips[clipIndex];
+      if (clip) copyClip(clip);
+      return;
+    }
     if (isPathMode) {
       const listing = pathAnswer.data;
       if (!isCurrentListing(listing, inputValue)) {
@@ -727,7 +808,7 @@ export const Overlay: React.FC = () => {
         />
       )}
 
-      <SearchLoadingBar visible={remoteSearchLoading || pathAnswer.slow} />
+      <SearchLoadingBar visible={remoteSearchLoading || pathAnswer.slow || clipAnswer.slow} />
       <TransferCard />
 
       {/* Only on the idle screen, so it never competes with results. */}
@@ -772,6 +853,25 @@ export const Overlay: React.FC = () => {
             sendToDevicesPath={sendToDevicesPath}
             devices={availableDevices}
             onCloseSendToDevices={closeSendToDevices}
+          />
+        )}
+        {isClipMode && clipCopyFailure && (
+          <p role="alert" className="error-text px-4 py-2">
+            {clipCopyFailure}
+          </p>
+        )}
+        {isClipMode && clipAnswer.error !== null && (
+          <EmptyState {...clipListError(clipAnswer.error)} />
+        )}
+        {isClipMode && clipsCurrent && shownClips.length === 0 && (
+          <EmptyState {...clipEmptyMessage(clipQuery)} />
+        )}
+        {isClipMode && shownClips.length > 0 && (
+          <ClipList
+            clips={shownClips}
+            selectedIndex={clipIndex}
+            onChoose={copyClip}
+            onHover={setClipIndex}
           />
         )}
         {!loading &&
@@ -824,6 +924,7 @@ export const Overlay: React.FC = () => {
                   <p>Type to search files and apps</p>
                   <p>/ or ~ to browse folders</p>
                   <p>@ to search a paired device</p>
+                  <p>clip: to search your clipboard history</p>
                   <p>Right arrow on a file for actions</p>
                   <p>Type a calculation like 45 * 12</p>
                 </div>

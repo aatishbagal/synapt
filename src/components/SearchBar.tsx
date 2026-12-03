@@ -238,7 +238,7 @@ export const SearchBar: React.FC<Props> = ({
           placeholder={
             selectedDevice
               ? `Search on ${selectedDevice.device_name}...`
-              : 'Search files, apps, @device, /path, or calculate...'
+              : 'Search files, apps, @device, /path, clip:, or calculate...'
           }
           className="flex-1 min-w-0 bg-transparent text-sm outline-none"
           style={{ color: 'var(--text)' }}
