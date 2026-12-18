@@ -2,6 +2,20 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0]
+### Added
+- Browse folders from the search box: type `/` or `~` (or a drive letter on Windows), press Tab to complete a path, and use the folder path at the top to go back
+- Type `clip:` to search your SynaptClip history and press Enter to copy a clip
+- Keyboard shortcut guide: press ? in an empty search box, or use the keyboard button in the header
+- Blended ranking, which also favours files and apps you open often. Relevance stays the default, and Settings can clear your usage history
+- Open on setting: show Synapt on the screen with the cursor or on the primary screen. On Wayland the desktop decides
+- Clipboard sharing: let one paired device, or all of them, browse your SynaptClip history. Off until you turn it on in Settings
+### Changed
+- Typing `/` now browses folders on your disk instead of searching folder names. A folder name after `/` still finds an indexed folder when nothing at the top of the disk has that name
+- Bundled SynaptCore 0.3.0
+### Security
+- The local API used by SynaptClip now refuses requests from web pages
+
 ## [0.6.4] - 2026-12-01 (hotfix)
 ### Added
 - A notice on the home screen when an update is ready, with Install and Dismiss

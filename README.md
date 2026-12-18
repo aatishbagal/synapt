@@ -23,11 +23,14 @@ Synapt is a Spotlight-style launcher and LAN file utility — summon it with a g
 - Remote search across trusted peer devices on the same network
 - Encrypted peer-to-peer file transfer — no cloud, no account required
 - Device pairing with code verification (TOFU trust model)
-- Input modes: bare query (file search), /prefix (folders only), @device (remote search), @settings (open settings), arithmetic (inline calculator)
+- Path search: type `/` or `~` (or a drive letter on Windows) to browse folders, with Tab completion
+- Clipboard search: type `clip:` to search and copy your SynaptClip history
+- Inline calculator
+- Optional Blended ranking that also favours the files and apps you open often
 - Shared directory allow-list — peers only access what you explicitly share
-- Persistent file index in SQLite, tantivy full-text index rebuilt on startup
+- Persistent file index in SQLite and tantivy, kept between launches
 - System tray icon with show/hide
-- SynaptClip integration — cross-device clipboard sync via local API when SynaptClip is installed
+- SynaptClip integration — cross-device clipboard sync via local API when SynaptClip is installed, with optional clipboard sharing between paired devices
 - Linux (X11, Wayland GNOME, Wayland wlroots), Windows, macOS
 
 ## How It Works
@@ -43,7 +46,9 @@ Synapt is a Spotlight-style launcher and LAN file utility — summon it with a g
 | Input | Result |
 |---|---|
 | `report` | Search local files for "report" |
-| `/documents` | Search within directories only |
+| `/` or `~` | Browse folders. Enter opens a file or lists a folder |
+| `/documents/rep` | List matches for "rep" inside a folder. Indexed folders also match by name |
+| `clip: invoice` | Search your SynaptClip history. Enter copies the clip |
 | `@alice-laptop report` | Search alice-laptop's shared files for "report" |
 | `@settings` | Open settings |
 | `2 * (3 + 4)` | Evaluate arithmetic inline |
@@ -51,6 +56,9 @@ Synapt is a Spotlight-style launcher and LAN file utility — summon it with a g
 | Escape | Dismiss the overlay |
 | Up / Down | Navigate results |
 | Enter | Open or copy selected result |
+| Tab | Complete a path |
+| Right | Show actions for a file |
+| ? | Show every keyboard shortcut (when the search box is empty) |
 
 ## Installation
 
@@ -80,9 +88,7 @@ GNOME does not support system trays by default. Install the [AppIndicator and KS
 
 ### GNOME Wayland — global hotkey
 
-The global hotkey (Ctrl+Space) does not fire under GNOME on Wayland. The shortcut registers without error, but GNOME's Wayland compositor does not deliver globally-grabbed key combinations to applications, so the keypress never reaches Synapt. This is a limitation of the underlying global-shortcut implementation, not a configuration issue.
-
-Until native Wayland support lands (planned for v0.5, via the XDG Desktop Portal GlobalShortcuts interface), use a **GNOME on Xorg** session, where the hotkey works normally. Pick "GNOME on Xorg" from the gear menu on the GDM login screen. The hotkey also works as expected on Windows, macOS, and X11 Linux sessions.
+On Wayland, Synapt registers its hotkey through the XDG Desktop Portal GlobalShortcuts interface. Your desktop may ask you to approve the shortcut the first time, and it decides which keys are used: change them in your desktop's keyboard settings rather than in Synapt. If your desktop does not support this portal, use an X11 session.
 
 ## Security
 
@@ -97,6 +103,8 @@ When SynaptClip is installed and running on the same machine, Synapt exposes a l
 - Send clipboard entries from SynaptClip to any trusted peer device
 - Receive clipboard entries from a peer's SynaptClip and have them appear in the local clip history
 - SynaptClip's panel shows a Devices section listing trusted peers when Synapt is running
+- Browse a paired device's clipboard history from SynaptClip, if that device shares it. Sharing is off by default and is turned on in Synapt's Settings under Trusted devices, for one device or for all of them
+- Search your own clipboard history from Synapt with `clip:`
 
 ### How it works
 
@@ -111,7 +119,7 @@ When SynaptClip sends a clip to a peer, it calls Synapt's local API. Synapt wrap
 3. Install SynaptClip on both devices.
 4. Launch SynaptClip. It detects Synapt automatically.
 
-No additional configuration is needed.
+No additional configuration is needed to send clips. Browsing another device's clipboard needs version 0.7.0 of both apps on both devices, and sharing turned on for your device on the other one.
 
 ### API
 

@@ -23,6 +23,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # build-label.txt marks test builds with a red badge. A release must not
+      # carry one, so it has to be empty before anything reaches main.
+      - name: Check the test build label is empty
+        run: |
+          if grep -q '[^[:space:]]' build-label.txt; then
+            echo "::error file=build-label.txt::Empty build-label.txt before merging to main."
+            exit 1
+          fi
+
       - name: Read version from tauri.conf.json
         id: version
         run: echo "version=$(jq -r .version src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"

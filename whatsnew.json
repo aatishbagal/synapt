@@ -1,6 +1,16 @@
 {
   "versions": [
     {
+      "version": "0.7.0",
+      "date": null,
+      "headline": "Browse folders, search clips and share your clipboard",
+      "highlights": [
+        "Type / or ~ to browse folders from the search box",
+        "Type clip: to search your SynaptClip history",
+        "Let a paired device browse your clipboard, off until you turn it on"
+      ]
+    },
+    {
       "version": "0.6.4",
       "date": "2026-12-01",
       "headline": "Update notice and indexing fixes",

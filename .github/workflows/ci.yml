@@ -43,6 +43,17 @@ jobs:
         with:
           python-version: '3.12'
 
+      # build-label.txt marks test builds with a red badge. A release must not
+      # carry one, so it has to be empty before anything reaches main.
+      - name: Check the test build label is empty
+        if: github.event_name == 'pull_request'
+        working-directory: synapt
+        run: |
+          if grep -q '[^[:space:]]' build-label.txt; then
+            echo "::error file=build-label.txt::Empty build-label.txt before merging to main."
+            exit 1
+          fi
+
       - name: Test core release coordination
         working-directory: synapt
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
@@ -85,7 +96,7 @@ jobs:
         working-directory: synapt
         run: npm ci
 
-      # Cargo.toml accepts any compatible core (^0.2.x), and core/dev may already
+      # Cargo.toml accepts any compatible core (^0.3.x), and core/dev may already
       # carry a newer patch than Cargo.lock records. Resolving without --locked
       # rewrites only the synapt-core version line (cargo update would re-resolve
       # unrelated crates), so the --locked steps below check against core/dev.
