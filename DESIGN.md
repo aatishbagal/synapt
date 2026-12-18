@@ -13,7 +13,7 @@ gap is listed under "Current code differs" so it can be fixed, not copied.
 2. Consistent over clever - use the system, do not invent exceptions
 3. Platform-aware - the overlay must feel at home on macOS, Windows, and Linux
 4. No decorative accents - the accent colour is reserved for interactive and active states only, never used for decoration, borders on cards, or status indicators
-5. No status dots or pill badges - use text labels instead
+5. No status dots or pill badges - use text labels instead (the test build badge is the one exception)
 
 ## Colour Tokens
 
@@ -114,7 +114,7 @@ Declared once in a separate `:root` block because the value is the same in both 
 | Token | Value | Use |
 |---|---|---|
 | `--on-accent` | `#ffffff` | Text on accent- or danger-filled buttons |
-| `--backdrop` | `rgba(0, 0, 0, 0.6)` | Pairing dialog and What's New modal backdrop |
+| `--backdrop` | `rgba(0, 0, 0, 0.6)` | Pairing dialog, What's New modal and shortcut guide backdrop |
 
 All other tokens except the fills differ between dark and light.
 
@@ -296,7 +296,7 @@ Current code differs:
 - 100 - device picker
 - 200 - inline confirmation
 - 1000 - Select popup
-- 2000 - What's New modal
+- 2000 - What's New modal, keyboard shortcut guide
 
 ## Platform Considerations
 
@@ -415,6 +415,51 @@ Implemented by `.input`. The search bar is the full-width `.input` inside a `--b
 
 Implemented by `InlineConfirm` with `tone="danger"` (destructive confirm) or the default tone (accent confirm), and a `.btn-ghost` Cancel.
 
+### Path Search
+
+Typing `/`, `~` or a drive letter lists a folder. The search field keeps focus throughout, and the mode label reads "Path".
+
+- `PathBreadcrumb`: a 24px row under the search strip, 12px text, segments split by a 12px chevron. The current folder is `--text`, the others `--muted` and underlined on hover. Long paths keep the first segment and the last three, with "..." between; the full path is in the row's title
+- Each segment is a button that lists that folder; Escape on one returns focus to the search field
+- `PathEntryList`: `.list-row` with a 16px folder or file glyph (`FileGlyphs`, `--muted` stroke) and the word "Folder" on the right of folders, so the two never differ by glyph alone
+- Enter lists a folder or opens a file, Tab completes the path, Right opens the file actions, Backspace after a separator goes up a folder
+- A cut-short list ends with one muted line ("Showing 200 of 1,204. Keep typing to narrow."). Several indexed folders with the same name are listed under "Several indexed folders have this name. Choose one."
+- Nothing to show uses `EmptyState` with text from `src/utils/pathMessages.ts`, and a secondary "Go to ..." button when a folder above exists
+
+### File Actions Menu
+
+- `FileActionsMenu`, attached under a file row in search results and path search: `--surface`, `0 0 8px 8px` radius, 13px items with 8px vertical padding, text lined up with the row above
+- Items: Open, Reveal in file manager, Send to devices. The highlighted item uses the Active style (`--surface-hover` fill, `--accent` label)
+- Right opens it, Left closes it, Up and Down wrap
+
+### Clipboard Results
+
+Typing `clip:` lists SynaptClip history. The mode label reads "Clipboard".
+
+- `ClipList`: `.list-row` with a one-line 13px preview over one muted 12px line of time, source, length and "Pinned", split by " | "
+- Enter or a click copies. A failed copy is one `.error-text` line above the list
+- SynaptClip not running, too old, or with nothing to show each have their own `EmptyState` text in `src/utils/clipFormat.ts`
+
+### Clipboard Sharing Controls
+
+- In Settings with the trusted devices: one checkbox for all paired devices, then one per device
+- Turning either on asks first through `InlineConfirm`, in words that say sensitive clips are included. Turning it off takes effect at once
+- With sharing on for all devices, each device's checkbox is checked, disabled, and explained by "Allowed by the setting above"
+- A switch shows only what was saved, so a failed save never leaves it on
+
+### Keyboard Shortcut Guide
+
+- `ShortcutGuide`, a modal built like What's New: `--backdrop`, a 480px `--surface` card (at most 90% of the window) with a 1px `--border` and 8px radius, the fade and spring presets (fade only under reduced motion)
+- Opens with "?" from an empty search field and from the keyboard icon in the header, named "Keyboard shortcuts"
+- Escape, Close or a backdrop click close only the guide; focus stays inside while open and returns to the search field
+- Content is one array in `src/utils/shortcuts.ts`, with the global hotkey read from settings and the platform's modifier names. Change it whenever a shortcut changes
+- Key labels are plain muted monospace text, never pills
+
+### Test Build Badge
+
+- `TestBuildBadge`, at the right of the top bar: "Test build 0.7.0-beta.1 (774098a, uncommitted)", 11px `--danger` text in a 1px dotted `--danger` outline, 4px radius, truncated when space is short
+- The one exception to the no-badges rule. It appears only when `build-label.txt` has a label, so a stable release never shows it. Do not reuse the style
+
 ## Experimental UI
 
 Hidden for now: `EXPERIMENTAL_UI_AVAILABLE` in `src/experimental.ts` is `false`, which
@@ -443,7 +488,7 @@ kept, not re-introduced.
 - Visibility of system status (1): the search bar always shows the current input mode as a text label, announced to screen readers; pairing shows "Waiting for the other device to confirm" while it waits; the folder empty state says when a rescan is running.
 - User control and freedom (3): removing a trusted device now asks first through `InlineConfirm`; Escape always backs out of the pairing dialog, rejecting an incoming request.
 - Consistency and standards (4): buttons, inputs, list rows, section headings and empty states share the classes and `EmptyState` component listed under Interactive States, instead of per-component styles.
-- Recognition rather than recall (6): the idle empty state lists every input mode (`/` folders, `@` devices, right arrow for file actions, calculations), and each no-results state says what to try next.
+- Recognition rather than recall (6): the idle empty state lists every input mode (`/` or `~` folders, `@` devices, `clip:` clipboard history, right arrow for file actions, calculations), and each no-results state says what to try next.
 - Error recovery (9): backend errors are no longer shown raw. `src/utils/errors.ts` turns them into a plain sentence with a next step, and Settings shows each failure inside the section where the action failed.
 - Accessibility: icon-only buttons carry `aria-label`, dialogs use `role="dialog"` and `aria-modal`, errors use `role="alert"`, and a global `:focus-visible` ring makes keyboard focus visible everywhere.
 - Contrast (WCAG 2.1 AA): failing text tokens were adjusted to the smallest passing value; see the Contrast table under Colour Tokens.

@@ -5333,7 +5333,7 @@ dependencies = [
 
 [[package]]
 name = "synapt"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5378,7 +5378,7 @@ dependencies = [
 
 [[package]]
 name = "synapt-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "ashpd",
  "chrono",

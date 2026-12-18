@@ -185,24 +185,40 @@ fn route(handle: &AppHandle, host: &Host, cmd: TrayCommand) {
     }
 }
 
-fn show_self(handle: &AppHandle) {
-    if let Some(window) = handle.get_webview_window(WINDOW_LABEL) {
-        crate::entrance::note_show();
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Run a window action on the main thread. Tray clicks already arrive there and
+/// run inline; commands from the shared tray channel arrive on a background
+/// thread, and placing the window before showing it needs the main thread.
+fn on_main_thread(handle: &AppHandle, action: fn(&AppHandle)) {
+    let inner = handle.clone();
+    if let Err(e) = handle.run_on_main_thread(move || action(&inner)) {
+        tracing::warn!("could not run a window action on the main thread: {e}");
     }
 }
 
-fn toggle_self(handle: &AppHandle) {
-    if let Some(window) = handle.get_webview_window(WINDOW_LABEL) {
-        if window.is_visible().unwrap_or(false) {
-            crate::entrance::hide(&window);
-        } else {
+fn show_self(handle: &AppHandle) {
+    on_main_thread(handle, |handle| {
+        if let Some(window) = handle.get_webview_window(WINDOW_LABEL) {
             crate::entrance::note_show();
+            crate::window_placement::position_before_show(&window);
             let _ = window.show();
             let _ = window.set_focus();
         }
-    }
+    });
+}
+
+fn toggle_self(handle: &AppHandle) {
+    on_main_thread(handle, |handle| {
+        if let Some(window) = handle.get_webview_window(WINDOW_LABEL) {
+            if window.is_visible().unwrap_or(false) {
+                crate::entrance::hide(&window);
+            } else {
+                crate::entrance::note_show();
+                crate::window_placement::position_before_show(&window);
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
+    });
 }
 
 fn launch_sibling(target: AppKind) {
