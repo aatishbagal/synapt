@@ -2,7 +2,7 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.7.0]
+## [0.7.0] - 2026-12-18
 ### Added
 - Browse folders from the search box: type `/` or `~` (or a drive letter on Windows), press Tab to complete a path, and use the folder path at the top to go back
 - Type `clip:` to search your SynaptClip history and press Enter to copy a clip
