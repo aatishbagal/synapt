@@ -127,3 +127,48 @@ unsafe fn ns_string(text: &std::ffi::CStr) -> *mut objc::runtime::Object {
     let s: *mut Object = msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()];
     s
 }
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayPixelsHigh(display: u32) -> usize;
+}
+
+/// AppKit's NSPoint, passed by value to `setFrameTopLeftPoint:`.
+#[repr(C)]
+struct NsPoint {
+    x: f64,
+    y: f64,
+}
+
+/// Move a window's top-left corner to a global position in points, applying it
+/// before this call returns.
+///
+/// Tauri's `set_position` queues the move on the main dispatch queue, so when it
+/// runs on the main thread right before `show()` the window appears at its old
+/// position and jumps a moment later. Doing the move synchronously avoids that.
+/// Must run on the main thread; returns an error otherwise so the caller can
+/// fall back to `set_position`.
+// The `objc` crate's `msg_send!` macro expands a `cfg(feature = "cargo-clippy")`
+// check that clippy's stable check-cfg lint doesn't recognize; this is upstream, not ours.
+#[allow(unexpected_cfgs)]
+pub fn set_window_top_left_sync(window: &tauri::WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+    use objc::runtime::Object;
+    use objc::{msg_send, sel, sel_impl};
+
+    if unsafe { libc::pthread_main_np() } == 0 {
+        return Err("not on the main thread".to_string());
+    }
+    let ns_window = window.ns_window().map_err(|e| e.to_string())? as *mut Object;
+    if ns_window.is_null() {
+        return Err("no native window".to_string());
+    }
+    // AppKit's origin is the bottom-left of the main display, y growing upwards;
+    // flip the top-left based position the same way tao does.
+    let main_height = unsafe { CGDisplayPixelsHigh(CGMainDisplayID()) } as f64;
+    let point = NsPoint { x, y: main_height - y };
+    unsafe {
+        let _: () = msg_send![ns_window, setFrameTopLeftPoint: point];
+    }
+    Ok(())
+}

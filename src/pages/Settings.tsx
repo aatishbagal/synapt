@@ -5,7 +5,14 @@ import { useNavigate } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { ArrowLeft } from 'lucide-react';
-import { IndexProgress, InviteCodeInfo, IpcStatus, TrustedPeer } from '../types';
+import {
+  ClipboardSharing,
+  IndexProgress,
+  InviteCodeInfo,
+  IpcStatus,
+  PlacementSupport,
+  TrustedPeer,
+} from '../types';
 import { PairingDialog } from '../components/PairingDialog';
 import { useTheme } from '../hooks/useTheme';
 import { useHotkeyInfo } from '../hooks/useHotkeyInfo';
@@ -203,6 +210,18 @@ export const Settings: React.FC = () => {
   const [autostart, setAutostart] = useState(false);
   const [theme, setTheme] = useState('dark');
   const [autoSelect, setAutoSelect] = useState<AutoSelectMode>(DEFAULT_AUTO_SELECT);
+  // Stored values are checked by the backend; anything unknown reads as the default.
+  const [rankingMode, setRankingMode] = useState<'relevance' | 'blended'>('relevance');
+  const [windowScreen, setWindowScreen] = useState<'cursor' | 'primary'>('cursor');
+  const [placement, setPlacement] = useState<PlacementSupport | null>(null);
+  const [confirmClearUsage, setConfirmClearUsage] = useState(false);
+  const [usageCleared, setUsageCleared] = useState(false);
+
+  // Who may browse this device's clipboard history. Null until loaded; every
+  // control shows only what the backend saved.
+  const [clipSharing, setClipSharing] = useState<ClipboardSharing | null>(null);
+  const [confirmShareAll, setConfirmShareAll] = useState(false);
+  const [confirmGrant, setConfirmGrant] = useState<string | null>(null);
 
   const [history, setHistory] = useState<TransferHistory[]>([]);
   const [ipcStatus, setIpcStatus] = useState<IpcStatus>({
@@ -313,6 +332,9 @@ export const Settings: React.FC = () => {
 
   const loadTrusted = useCallback(async () => {
     setTrusted(await invoke<TrustedPeer[]>('get_trusted_peers').catch(() => []));
+    // Sharing is keyed by trusted device, so it is reloaded with the list:
+    // a removed device never leaves a stale switch behind.
+    setClipSharing(await invoke<ClipboardSharing>('get_clipboard_sharing').catch(() => null));
   }, []);
   const loadSharedDirs = useCallback(async () => {
     setSharedDirs(await invoke<string[]>('get_shared_dirs').catch(() => []));
@@ -335,6 +357,9 @@ export const Settings: React.FC = () => {
       setCrashReports(settings.crash_reports_enabled !== 'false');
       setDownloadDir(settings.download_dir ?? '');
       setAutoSelect(parseAutoSelect(settings[AUTO_SELECT_KEY]));
+      setRankingMode(settings.ranking_mode === 'blended' ? 'blended' : 'relevance');
+      setWindowScreen(settings.window_screen === 'primary' ? 'primary' : 'cursor');
+      setPlacement(await invoke<PlacementSupport>('get_window_placement_support').catch(() => null));
       setShowApps(settings[SHOW_APP_RESULTS_KEY] !== 'false');
 
       setAppLocations(await invoke<AppScanLocation[]>('get_app_scan_locations').catch(() => []));
@@ -504,9 +529,39 @@ export const Settings: React.FC = () => {
     void loadTrusted();
   };
 
+  // --- Clipboard sharing ---
+  // Each change is saved first and the switches then show the reloaded state,
+  // so a failed save never leaves a switch showing a value that was not saved.
+  const reloadSharing = async () => {
+    setClipSharing(await invoke<ClipboardSharing>('get_clipboard_sharing').catch(() => clipSharing));
+  };
+  const setShareAll = async (enabled: boolean) => {
+    setConfirmShareAll(false);
+    clearError('trusted');
+    try {
+      await invoke('set_clipboard_share_all', { enabled });
+    } catch (e) {
+      fail('trusted', e, 'Could not change clipboard sharing. Try again.');
+    }
+    await reloadSharing();
+  };
+  const setGrant = async (deviceId: string, granted: boolean) => {
+    setConfirmGrant(null);
+    clearError('trusted');
+    try {
+      await invoke('set_clipboard_grant', { deviceId, granted });
+    } catch (e) {
+      fail('trusted', e, 'Could not change clipboard sharing for that device. Try again.');
+    }
+    await reloadSharing();
+  };
+  const grantFor = (deviceId: string): boolean =>
+    clipSharing?.devices.find(d => d.device_id === deviceId)?.granted ?? false;
+
   // --- Trusted Devices ---
   const removePeer = async (deviceId: string) => {
     setConfirmRemovePeer(null);
+    if (confirmGrant === deviceId) setConfirmGrant(null);
     clearError('trusted');
     await invoke('revoke_peer_cmd', { deviceId }).catch(e =>
       fail('trusted', e, 'Could not remove the device. Try again.'),
@@ -630,6 +685,27 @@ export const Settings: React.FC = () => {
     setAutoSelect(parseAutoSelect(value));
     await savePreference(AUTO_SELECT_KEY, value, () => setAutoSelect(previous));
   };
+  const changeRankingMode = async (value: string) => {
+    const previous = rankingMode;
+    setRankingMode(value === 'blended' ? 'blended' : 'relevance');
+    await savePreference('ranking_mode', value, () => setRankingMode(previous));
+  };
+  const changeWindowScreen = async (value: string) => {
+    const previous = windowScreen;
+    setWindowScreen(value === 'primary' ? 'primary' : 'cursor');
+    await savePreference('window_screen', value, () => setWindowScreen(previous));
+  };
+  const clearUsageHistory = async () => {
+    setConfirmClearUsage(false);
+    clearError('preferences');
+    setUsageCleared(false);
+    try {
+      await invoke<number>('clear_usage_history');
+      setUsageCleared(true);
+    } catch (e) {
+      fail('preferences', e, 'Could not clear usage history. Try again.');
+    }
+  };
   const changeTheme = async (value: string) => {
     const previous = theme;
     setTheme(value);
@@ -698,6 +774,52 @@ export const Settings: React.FC = () => {
             </p>
           ) : (
             <div className="flex flex-col gap-2">
+              <div className="flex flex-col gap-1 px-3 py-2" style={{ ...itemCard, position: 'relative' }}>
+                <AnimatePresence>
+                  {confirmShareAll && (
+                    <InlineConfirm
+                      key="share-all"
+                      message="Paired devices will be able to browse everything in your SynaptClip history, including anything sensitive you copied. Only turn this on if you trust every paired device."
+                      confirmLabel="Share with all"
+                      onConfirm={() => void setShareAll(true)}
+                      onCancel={() => setConfirmShareAll(false)}
+                    />
+                  )}
+                </AnimatePresence>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={clipSharing?.share_all ?? false}
+                    disabled={clipSharing === null}
+                    onChange={e => {
+                      if (e.target.checked) {
+                        setConfirmGrant(null);
+                        setConfirmShareAll(true);
+                      } else {
+                        void setShareAll(false);
+                      }
+                    }}
+                    aria-describedby="clip-sharing-help"
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                  <span className="text-xs" style={{ color: 'var(--text)' }}>
+                    Share clipboard with all paired devices
+                  </span>
+                </label>
+                <div id="clip-sharing-help" className="flex flex-col">
+                  <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    Lets a paired device browse your SynaptClip history from its own SynaptClip.
+                  </span>
+                  <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    Nothing is shared by default, and sensitive clips are not filtered out yet.
+                  </span>
+                </div>
+                {clipSharing === null && (
+                  <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    Clipboard sharing settings could not be loaded. Reopen Settings to try again.
+                  </span>
+                )}
+              </div>
               {trusted.map(p => (
                 <div
                   key={p.device_id}
@@ -705,6 +827,15 @@ export const Settings: React.FC = () => {
                   style={{ ...itemCard, position: 'relative' }}
                 >
                   <AnimatePresence>
+                    {confirmGrant === p.device_id && (
+                      <InlineConfirm
+                        key="grant"
+                        message={`${p.device_name} will be able to browse everything in your SynaptClip history, including anything sensitive you copied.`}
+                        confirmLabel="Share"
+                        onConfirm={() => void setGrant(p.device_id, true)}
+                        onCancel={() => setConfirmGrant(null)}
+                      />
+                    )}
                     {confirmRemovePeer === p.device_id && (
                       <InlineConfirm
                         key="remove"
@@ -722,8 +853,44 @@ export const Settings: React.FC = () => {
                     <p className="text-xs" style={{ color: 'var(--muted)' }}>
                       paired {relativeDate(p.paired_at)} | last seen {relativeDate(p.last_seen)}
                     </p>
+                    <label className="flex items-center gap-2 cursor-pointer" style={{ marginTop: 4 }}>
+                      <input
+                        type="checkbox"
+                        // With the setting above on, every device is allowed and its
+                        // own grant is left as it was for when that setting is off.
+                        checked={clipSharing?.share_all ? true : grantFor(p.device_id)}
+                        disabled={clipSharing === null || clipSharing.share_all}
+                        onChange={e => {
+                          if (e.target.checked) {
+                            setConfirmRemovePeer(null);
+                            setConfirmShareAll(false);
+                            setConfirmGrant(p.device_id);
+                          } else {
+                            void setGrant(p.device_id, false);
+                          }
+                        }}
+                        aria-label={`Share clipboard with ${p.device_name}`}
+                        aria-describedby={clipSharing?.share_all ? `share-all-note-${p.device_id}` : undefined}
+                        style={{ accentColor: 'var(--accent)' }}
+                      />
+                      <span className="text-xs" style={{ color: 'var(--text)' }}>Share clipboard</span>
+                    </label>
+                    {clipSharing?.share_all && (
+                      <p id={`share-all-note-${p.device_id}`} className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        Allowed by the setting above
+                      </p>
+                    )}
                   </div>
-                  <button onClick={() => setConfirmRemovePeer(p.device_id)} className="btn btn-destructive shrink-0 ml-2">Remove</button>
+                  <button
+                    onClick={() => {
+                      setConfirmGrant(null);
+                      setConfirmRemovePeer(p.device_id);
+                    }}
+                    aria-label={`Remove ${p.device_name}`}
+                    className="btn btn-destructive shrink-0 ml-2"
+                  >
+                    Remove
+                  </button>
                 </div>
               ))}
             </div>
@@ -1007,6 +1174,7 @@ export const Settings: React.FC = () => {
                 </span>
               </div>
               <Select
+                label="Select first result"
                 value={autoSelect}
                 options={[
                   { value: 'any', label: 'Any result' },
@@ -1014,6 +1182,78 @@ export const Settings: React.FC = () => {
                   { value: 'off', label: 'Off' },
                 ]}
                 onChange={changeAutoSelect}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col min-w-0">
+                <span className="text-xs" style={{ color: 'var(--text)' }}>Ranking</span>
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  Blended also favours files and apps you open often. Relevance always comes first.
+                </span>
+              </div>
+              <Select
+                label="Ranking"
+                value={rankingMode}
+                options={[
+                  { value: 'relevance', label: 'Relevance' },
+                  { value: 'blended', label: 'Blended' },
+                ]}
+                onChange={changeRankingMode}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2" style={{ position: 'relative' }}>
+              <AnimatePresence>
+                {confirmClearUsage && (
+                  <InlineConfirm
+                    key="clear-usage"
+                    tone="danger"
+                    message="Clear usage history? Blended ranking starts learning what you open from scratch. This cannot be undone."
+                    confirmLabel="Clear"
+                    onConfirm={() => void clearUsageHistory()}
+                    onCancel={() => setConfirmClearUsage(false)}
+                  />
+                )}
+              </AnimatePresence>
+              <div className="flex flex-col min-w-0">
+                <span className="text-xs" style={{ color: 'var(--text)' }}>Usage history</span>
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }} role="status">
+                  {usageCleared
+                    ? 'Usage history cleared.'
+                    : 'Remembers what you open. It only affects Blended ranking.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setUsageCleared(false);
+                  setConfirmClearUsage(true);
+                }}
+                className="btn btn-secondary shrink-0"
+              >
+                Clear usage history
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col min-w-0">
+                <span className="text-xs" style={{ color: 'var(--text)' }}>Open on</span>
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  {placement && !placement.supported
+                    ? placement.reason ?? 'Your system decides where Synapt opens.'
+                    : 'Which screen the search window appears on.'}
+                </span>
+              </div>
+              <Select
+                label="Open on"
+                value={windowScreen}
+                options={[
+                  { value: 'cursor', label: 'Screen with cursor' },
+                  { value: 'primary', label: 'Primary screen' },
+                ]}
+                onChange={changeWindowScreen}
+                disabled={placement !== null && !placement.supported}
               />
             </div>
 
@@ -1050,6 +1290,7 @@ export const Settings: React.FC = () => {
             <label className="flex items-center justify-between">
               <span className="text-xs" style={{ color: 'var(--text)' }}>Theme</span>
               <Select
+                label="Theme"
                 value={theme}
                 options={[
                   { value: 'dark', label: 'Dark' },

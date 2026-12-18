@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod build_info;
 mod commands;
 mod hotkey;
 mod crash;
@@ -13,6 +14,7 @@ mod share;
 mod notify;
 mod updates;
 mod ipc;
+mod window_placement;
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -69,6 +71,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    let build = build_info::current();
+    tracing::info!(
+        "{} {} ({}, commit {})",
+        crash::APP_NAME,
+        env!("CARGO_PKG_VERSION"),
+        build.label.as_deref().map_or("no test build label".to_string(), |l| format!("test build {l}")),
+        build.commit_text().as_deref().unwrap_or("unknown"),
+    );
+
     let db = Arc::new(Db::open().await?);
     let identity = Arc::new(trust::init_identity(&db).await?);
     tracing::info!("identity: {} / {}", identity.device_id, identity.device_name);
@@ -112,6 +123,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .flatten()
         .unwrap_or_else(|| hotkey::DEFAULT_HOTKEY.to_string());
+
+    window_placement::set_cached_mode(window_placement::parse_screen_mode(
+        db.get_setting(window_placement::WINDOW_SCREEN_KEY).await.ok().flatten().as_deref(),
+    ));
 
     // The background network servers hold an immutable Arc<LocalIdentity>; the
     // commands layer holds a separate lockable copy whose device name can change.
@@ -414,6 +429,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_crash_log_path,
             commands::is_first_launch,
             commands::show_main_window,
+            commands::get_window_placement_support,
+            commands::list_path_entries,
+            commands::clear_usage_history,
+            commands::search_local_clips,
+            commands::copy_local_clip,
+            commands::get_clipboard_sharing,
+            commands::set_clipboard_share_all,
+            commands::set_clipboard_grant,
+            commands::search_peer_clips,
+            commands::check_remote_path,
             commands::check_crash_log,
             commands::dismiss_crash_log,
             commands::open_crash_report_email,
@@ -423,6 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::check_for_update,
             commands::install_update,
             commands::get_app_version,
+            commands::get_build_label,
             commands::get_whats_new,
             commands::get_last_seen_version,
             commands::set_last_seen_version,

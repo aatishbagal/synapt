@@ -1,6 +1,6 @@
 # Privacy Policy - Synapt
 
-Last updated: October 2026
+Last updated: December 2026
 
 ## What Synapt collects
 
@@ -16,6 +16,8 @@ Synapt stores the following data locally in a SQLite database on your device:
 - An index of file names, paths, types, and sizes from directories you choose to add
 - An index of the applications installed on your device, used by the launcher
 - Transfer history (file names, sizes, peer device identifiers, and timestamps)
+- How many times you opened each file and app from Synapt and when you last did. This is recorded whichever ranking you choose, but only Blended ranking uses it. You can clear it in Settings
+- Which paired devices you allow to browse your clipboard
 - Application settings
 - A crash log, if Synapt has crashed, kept until you send or dismiss the crash report prompt
 
@@ -33,9 +35,21 @@ When you pair with another device and transfer files, the file content is sent d
 
 When SynaptClip is also installed, Synapt may receive clipboard text from a peer device and forward it to SynaptClip on the same machine over a loopback connection.
 
+A device you have paired with can search the files in the folders you share and the names of your installed apps, and can open those apps on this device. It can also ask whether an exact path exists. Synapt answers that only for the folders you share and reports everything else as not found.
+
+### Clipboard sharing
+
+If you turn on clipboard sharing in Settings, the paired devices you choose can browse and search the text in your SynaptClip history at any time while both apps are running, without asking you again. This includes anything sensitive you copied. Up to 50 clips are sent per request, over the same encrypted connection used for files. Sharing is off by default, can be turned on for one device or for all paired devices, and stops as soon as you turn it off or remove the device. Clips a device already received are not taken back.
+
+When you type clip: in the search box, Synapt reads matching clips from SynaptClip on the same machine. It does not store them.
+
+### Local connections
+
+Synapt listens on the loopback address (127.0.0.1, port 57321) so SynaptClip can list your paired devices, send clips to them, and browse the clipboards they share with you. Other programs running on your computer can use this address too. Requests from web pages are refused.
+
 ### Update checks
 
-Synapt checks GitHub for new versions of itself and of SynaptCore, the shared component it bundles. When automatic checks are on, a check runs 15 seconds after launch and each time you open Settings. A check also runs whenever you select Check for updates.
+Synapt checks GitHub for new versions of itself and of SynaptCore, the shared component it bundles. When automatic checks are on, a check runs 15 seconds after launch and about once a day while Synapt is running. Opening Settings shows the last result, and checks again if that result is more than 6 hours old. A check also runs whenever you select Check for updates.
 
 Each check is a standard HTTPS request to github.com, api.github.com, and raw.githubusercontent.com that identifies the app and its version. Like any web request, it reveals your IP address to GitHub. It contains no personal data, files, clipboard content, or device identifiers. When you choose to install an update, the installer is downloaded from GitHub Releases.
 
@@ -52,7 +66,7 @@ Crash reports are:
 - Opt-in only: nothing is sent without your explicit action
 - Sent via your own email client: Synapt opens a pre-filled draft and makes no network request of its own
 - Addressed to synapt.reports@aatish.io
-- Limited to the app version, the operating system, the time of the crash, the location in the code where the crash occurred, and the error message
+- Limited to the app version, the test build label and commit if there are any, the operating system, the time of the crash, the location in the code where the crash occurred, and the error message
 - Shown to you in full before sending: you can read, edit, or discard the draft in your email client
 
 Synapt does not add your files, clipboard content, or device identifiers to a crash report. The error message is produced by Synapt's own code and is not meant to contain personal data, but you can check it in the draft before you send it.

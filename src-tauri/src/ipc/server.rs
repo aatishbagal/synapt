@@ -1,8 +1,8 @@
 use axum::{
     extract::{ConnectInfo, State},
-    http::{Request, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -41,12 +41,15 @@ struct HealthResponse {
 /// Start the loopback IPC server. Binding failure is logged and tolerated so the
 /// rest of Synapt continues to run normally.
 pub async fn start(state: IpcState) {
-    let app = Router::new()
-        .route("/v1/health", get(health_handler))
-        .route("/v1/peers", get(peers_handler))
-        .route("/v1/clips/send", post(clips_send_handler))
-        .layer(axum::middleware::from_fn(require_loopback))
-        .with_state(state);
+    let app = guard(
+        Router::new()
+            .route("/v1/health", get(health_handler))
+            .route("/v1/peers", get(peers_handler))
+            .route("/v1/clips/send", post(clips_send_handler))
+            .route("/v1/peers/:peer_id/clips", get(peer_clips_handler)),
+        IPC_PORT,
+    )
+    .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], IPC_PORT));
     tracing::info!("IPC server listening on {}", addr);
@@ -70,6 +73,47 @@ pub async fn start(state: IpcState) {
     }
 }
 
+/// Put every route behind the loopback check and the web page check. `port` is
+/// the port the `Host` header must name.
+fn guard<S: Clone + Send + Sync + 'static>(routes: Router<S>, port: u16) -> Router<S> {
+    routes
+        .layer(axum::middleware::from_fn_with_state(port, reject_foreign_requests))
+        .layer(axum::middleware::from_fn(require_loopback))
+}
+
+/// Why a request must be refused before it reaches a handler, if it must.
+///
+/// Browsers add `Origin` to cross-site requests, and a DNS rebinding page sends
+/// its own domain as `Host`. SynaptClip's HTTP client does neither.
+fn foreign_request_reason(headers: &HeaderMap, port: u16) -> Option<&'static str> {
+    if headers.contains_key(header::ORIGIN) {
+        return Some("Requests from web pages are not accepted.");
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    match host {
+        Some(h) if allowed.contains(&h) => None,
+        _ => Some("Only local requests to 127.0.0.1 or localhost are accepted."),
+    }
+}
+
+/// Refuse requests with an `Origin` header or an unexpected `Host` with 403, so
+/// web pages cannot list peers, read their clips or send clips.
+async fn reject_foreign_requests(
+    State(port): State<u16>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(reason) = foreign_request_reason(req.headers(), port) {
+        tracing::warn!("ipc: refused a request to {}", req.uri().path());
+        return api_error(StatusCode::FORBIDDEN, "forbidden", reason).into_response();
+    }
+    next.run(req).await
+}
+
 /// Decide whether a remote address is permitted: loopback only, otherwise 403.
 fn check_loopback(addr: &SocketAddr) -> Result<(), StatusCode> {
     if addr.ip().is_loopback() {
@@ -90,6 +134,60 @@ pub async fn require_loopback(
         return Err(status);
     }
     Ok(next.run(req).await)
+}
+
+/// Map a failed peer clipboard request to the contract's status and error code.
+fn peer_clips_error(
+    kind: crate::network::clip_share::PeerRequestError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::network::clip_share::PeerRequestError as E;
+    let (status, code) = match kind {
+        E::PeerNotFound => (StatusCode::NOT_FOUND, "peer_not_found"),
+        E::NotShared => (StatusCode::FORBIDDEN, "not_shared"),
+        E::ClipboardUnavailable => (StatusCode::BAD_GATEWAY, "peer_clipboard_unavailable"),
+        E::Unsupported => (StatusCode::BAD_GATEWAY, "peer_unsupported"),
+        E::Timeout => (StatusCode::GATEWAY_TIMEOUT, "peer_timeout"),
+        E::Other => (StatusCode::BAD_GATEWAY, "peer_request_failed"),
+    };
+    api_error(status, code, kind.message())
+}
+
+/// Parse the optional `limit` and `query` parameters. A missing or invalid
+/// limit means the default; the core caps apply either way.
+fn peer_clips_params(params: &std::collections::HashMap<String, String>) -> (Option<usize>, Option<String>) {
+    let limit = params.get("limit").and_then(|v| v.trim().parse::<usize>().ok());
+    let query = params.get("query").map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
+    (limit, query)
+}
+
+/// GET /v1/peers/{peer_id}/clips: fetch a trusted, online peer's shared clips.
+async fn peer_clips_handler(
+    State(state): State<IpcState>,
+    axum::extract::Path(peer_id): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::network::clip_share;
+    let (limit, query) = peer_clips_params(&params);
+    let target = match clip_share::resolve_peer(&state.db, &state.peer_map, &peer_id).await {
+        Ok(target) => target,
+        Err(kind) => return peer_clips_error(kind),
+    };
+    match clip_share::request_clips(target.addr, &state.identity, &target.pubkey_b64, limit, query).await {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "api_version": "1",
+                "device":      { "id": target.device_id, "name": target.device_name },
+                "fetched_at":  snapshot.fetched_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "clips":       snapshot.clips,
+                "truncated":   snapshot.truncated,
+            })),
+        ),
+        Err(kind) => {
+            tracing::info!("ipc: clipboard request to {} failed: {:?}", target.device_name, kind);
+            peer_clips_error(kind)
+        }
+    }
 }
 
 async fn health_handler() -> Json<HealthResponse> {
@@ -442,6 +540,66 @@ mod tests {
         assert_eq!(check_loopback(&addr), Ok(()));
     }
 
+    /// Serve the real guard over HTTP and return the status for raw headers.
+    async fn guarded_status(port: u16, method: &str, path: &str, headers: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let status = response.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, response)
+    }
+
+    #[tokio::test]
+    async fn web_page_requests_are_refused_on_every_route() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok = || async { "reached" };
+        let app = guard(
+            Router::new()
+                .route("/v1/peers/:peer_id/clips", get(ok))
+                .route("/v1/clips/send", post(ok)),
+            port,
+        );
+        let server = tokio::spawn(async move {
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, service).await.unwrap();
+        });
+
+        for (method, path) in [("GET", "/v1/peers/a/clips"), ("POST", "/v1/clips/send")] {
+            for host in [format!("127.0.0.1:{port}"), format!("LOCALHOST:{port}")] {
+                let (status, body) =
+                    guarded_status(port, method, path, &format!("Host: {host}\r\n")).await;
+                assert_eq!(status, 200, "{method} {path} {host}");
+                assert!(body.ends_with("reached"));
+            }
+            for headers in [
+                format!("Host: evil.example:{port}\r\n"),
+                format!("Host: 127.0.0.1.evil.example:{port}\r\n"),
+                "Host: 127.0.0.1\r\n".to_string(),
+                format!("Host: 127.0.0.1:{}\r\n", port ^ 1),
+                "Host: \r\n".to_string(),
+                format!("Host: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n"),
+                format!("Host: 127.0.0.1:{port}\r\nOrigin: null\r\n"),
+                format!("Host: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"),
+            ] {
+                let (status, body) = guarded_status(port, method, path, &headers).await;
+                assert_eq!(status, 403, "{method} {path} {headers}");
+                assert!(body.contains(r#""error":"forbidden""#));
+                assert!(!body.contains("reached"));
+                assert!(!body.to_ascii_lowercase().contains("access-control-"));
+            }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn a_missing_host_is_refused() {
+        assert!(foreign_request_reason(&HeaderMap::new(), IPC_PORT).is_some());
+    }
+
     #[test]
     fn peers_handler_returns_api_version_one() {
         let body = peers_response(&[], &HashSet::new());
@@ -557,5 +715,36 @@ mod tests {
         assert_eq!(v["api_version"], "1");
         assert_eq!(v["error"], "peer_not_found");
         assert_eq!(v["message"], "nope");
+    }
+
+    #[test]
+    fn peer_clip_errors_follow_the_contract() {
+        use crate::network::clip_share::PeerRequestError as E;
+        let cases = [
+            (E::PeerNotFound, 404, "peer_not_found"),
+            (E::NotShared, 403, "not_shared"),
+            (E::ClipboardUnavailable, 502, "peer_clipboard_unavailable"),
+            (E::Unsupported, 502, "peer_unsupported"),
+            (E::Timeout, 504, "peer_timeout"),
+        ];
+        for (kind, status, code) in cases {
+            let (s, Json(v)) = peer_clips_error(kind);
+            assert_eq!(s.as_u16(), status);
+            assert_eq!(v["api_version"], "1");
+            assert_eq!(v["error"], code);
+            assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+    }
+
+    #[test]
+    fn peer_clip_params_are_lenient() {
+        let mut p = std::collections::HashMap::new();
+        assert_eq!(peer_clips_params(&p), (None, None));
+        p.insert("limit".to_string(), "abc".to_string());
+        p.insert("query".to_string(), "  ".to_string());
+        assert_eq!(peer_clips_params(&p), (None, None));
+        p.insert("limit".to_string(), "7".to_string());
+        p.insert("query".to_string(), " git ".to_string());
+        assert_eq!(peer_clips_params(&p), (Some(7), Some("git".to_string())));
     }
 }
